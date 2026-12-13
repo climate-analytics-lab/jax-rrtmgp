@@ -80,6 +80,9 @@ class RRTMOptics(optics_base.OpticsScheme):
     # Type narrowing
     assert self.gas_optics_lw is not None
     assert self.gas_optics_sw is not None
+    if jax.default_backend() == 'mps':
+      gas_optics._get_packed_gather_plan(self.gas_optics_lw, True)
+      gas_optics._get_packed_gather_plan(self.gas_optics_sw, False)
 
   def _od_fn(
       self,
@@ -549,6 +552,20 @@ class RRTMOptics(optics_base.OpticsScheme):
         }
       with jax.named_scope('gas_optics'):
         tau, other = gas_optics.compute_all_gpts_mxu(
+            lookup,
+            self.vmr_lib,
+            molecules,
+            temperature,
+            pressure,
+            vmr_fields,
+            is_lw=is_lw,
+            z_leading_output=z_leading_output,
+        )
+      return {'optical_depth': tau, second: other}
+
+    if jax.default_backend() == 'mps':
+      with jax.named_scope('gas_optics'):
+        tau, other = gas_optics.compute_all_gpts_gather(
             lookup,
             self.vmr_lib,
             molecules,

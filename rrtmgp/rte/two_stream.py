@@ -34,6 +34,7 @@ from rrtmgp.optics import optics
 from rrtmgp.optics import optics_base
 from rrtmgp.optics import optics_utils
 from rrtmgp.rte import longwave_noscat
+from rrtmgp.rte import metal_kernels
 from rrtmgp.rte import monochromatic_two_stream
 
 Array: TypeAlias = jax.Array
@@ -1571,6 +1572,46 @@ def _by_gpt(selector: Array, field: Array) -> Array:
   )
 
 
+def _band_runs(g2b_slice: np.ndarray) -> tuple[tuple[int, int], ...]:
+  """Run-length encode a 1D static slice of `g_point_to_bnd` into `(bnd, n)`."""
+  runs: list[tuple[int, int]] = []
+  cur = int(g2b_slice[0])
+  cnt = 1
+  for x in g2b_slice[1:]:
+    xi = int(x)
+    if xi == cur:
+      cnt += 1
+    else:
+      runs.append((cur, cnt))
+      cur, cnt = xi, 1
+  runs.append((cur, cnt))
+  return tuple(runs)
+
+
+def _by_gpt_runs(runs: tuple[tuple[int, int], ...], field: Array) -> Array:
+  """Project `(n_bnd, nc)` or `(nz, n_bnd, nc)` to g-points via static slices."""
+  if field.ndim == 2:
+    nc = field.shape[1]
+    if len(runs) == 1:
+      b, cnt = runs[0]
+      return jnp.broadcast_to(field[b : b + 1, :], (cnt, nc))
+    return jnp.concatenate(
+        [jnp.broadcast_to(field[b : b + 1, :], (cnt, nc)) for b, cnt in runs],
+        axis=0,
+    )
+  nz, _, nc = field.shape
+  if len(runs) == 1:
+    b, cnt = runs[0]
+    return jnp.broadcast_to(field[:, b : b + 1, :], (nz, cnt, nc))
+  return jnp.concatenate(
+      [
+          jnp.broadcast_to(field[:, b : b + 1, :], (nz, cnt, nc))
+          for b, cnt in runs
+      ],
+      axis=1,
+  )
+
+
 class _CloudZc:
   """The cloud optics of a column-minor solve, by band and then per chunk.
 
@@ -1896,6 +1937,35 @@ def solve_lw_zc(
   chunk, n_chunks, needs_mask = _column_minor_chunk_plan(
       n_gpt, gpt_chunk, nz, nc
   )
+  per_gpt_paths = (
+      cloud_path_liq_per_gpt is not None or cloud_path_ice_per_gpt is not None
+  )
+  if (
+      (
+          jax.default_backend() == 'mps'
+          or getattr(getattr(temperature, 'device', None), 'platform', None)
+          == 'mps'
+      )
+      and 1 <= nz <= 128
+      and nc >= 1
+      and lw_solver == LW_SOLVER_TWO_STREAM
+      and not per_gpt_paths
+      and metal_kernels.is_available()
+      and not metal_kernels.has_tracer(
+          pressure, temperature, molecules, atmos_state, vmr_fields,
+          sfc_temperature, cloud_r_eff_liq, cloud_path_liq, cloud_r_eff_ice,
+          cloud_path_ice, aerosol_optics, cloud_tau_scale_liq,
+          cloud_tau_scale_ice, cloud_mask_per_gpt,
+      )
+  ):
+    return metal_kernels.solve_lw_zc_metal(
+        pressure, temperature, molecules, optics_lib, atmos_state, vmr_fields,
+        sfc_temperature, cloud_r_eff_liq, cloud_path_liq, cloud_r_eff_ice,
+        cloud_path_ice, aerosol_optics, cloud_tau_scale_liq,
+        cloud_tau_scale_ice, with_clear_sky, with_aerosol_free, per_gpt_axis,
+        cloud_mask_per_gpt, _problem_prefixes(with_clear_sky, with_aerosol_free),
+        _reindex_vmr_fields,
+    )
 
   gas = optics_lib.compute_gas_optics_all_gpts(
       pressure,
@@ -1905,8 +1975,6 @@ def solve_lw_zc(
       is_lw=True,
       z_leading_output=True,
   )
-  tau_packed = _pack_chunks(gas['optical_depth'][1:-1], 1, n_chunks, chunk)
-  pfrac_packed = _pack_chunks(gas['planck_fraction'], 1, n_chunks, chunk)
 
   # The Planck function of every band at the faces, the surface and (for the
   # no-scattering solver) the layer centres, in one interpolation.
@@ -1930,9 +1998,6 @@ def solve_lw_zc(
   b_face = jnp.swapaxes(planck[:, : nz + 1], 0, 1)
   b_sfc = planck[:, nz + 1]
   b_layer = jnp.swapaxes(planck[:, nz + 2 :], 0, 1) if need_layer_src else None
-  selector = _band_selector(
-      lookup.g_point_to_bnd, lookup.n_bnd, n_chunks, chunk, dtype
-  )
 
   has_cloud = any(
       p is not None
@@ -1942,6 +2007,184 @@ def solve_lw_zc(
           cloud_path_liq_per_gpt,
           cloud_path_ice_per_gpt,
       )
+  )
+  per_gpt_paths = (
+      cloud_path_liq_per_gpt is not None or cloud_path_ice_per_gpt is not None
+  )
+  aerosol = _aerosol_zc(aerosol_optics, nz)
+
+  # On Metal/MPS, unroll spectral chunks with static slice/broadcast views and
+  # batch the requested two-stream problems along a problem axis so we avoid
+  # `WhileLoopPrimitive`, `_pack_chunks` transposes, middle-axis `_by_gpt`
+  # gathers, and repeated 2-stream level dispatches.
+  if (
+      jax.default_backend() == 'mps'
+      and n_chunks <= 16
+      and lw_solver == LW_SOLVER_TWO_STREAM
+      and not per_gpt_paths
+  ):
+    tau_int = gas['optical_depth'][1:-1]
+    pfrac_all = gas['planck_fraction']
+    cloud_mps = None
+    mask_zgc = None
+    if has_cloud:
+      cloud_mps = _CloudZc(
+          optics_lib, True, nz, nc, n_chunks, chunk, dtype,
+          r_eff_liq=cloud_r_eff_liq, path_liq=cloud_path_liq,
+          r_eff_ice=cloud_r_eff_ice, path_ice=cloud_path_ice,
+          path_liq_per_gpt=None, path_ice_per_gpt=None,
+          mask_per_gpt=None, per_gpt_axis=per_gpt_axis,
+          tau_scale_liq=cloud_tau_scale_liq, tau_scale_ice=cloud_tau_scale_ice,
+      )
+      if cloud_mask_per_gpt is not None:
+        mask_zgc = _interior(
+            jnp.asarray(cloud_mask_per_gpt, dtype=jnp.bool_),
+            nz,
+            axis=1 - per_gpt_axis,
+        )
+        if per_gpt_axis == 0:
+          mask_zgc = jnp.swapaxes(mask_zgc, 0, 1)
+    toa_col = _per_column(atmos_state.toa_flux_lw / n_gpt, nc, dtype)
+    sfc_emis_col = _per_column(atmos_state.sfc_emis, nc, dtype)
+    sfc_refl_col = 1.0 - sfc_emis_col
+    g2b = np.asarray(lookup.g_point_to_bnd)
+    prefixes = _problem_prefixes(with_clear_sky, with_aerosol_free)
+    acc_up = {p: jnp.zeros((nz + 1, nc), dtype=dtype) for p in prefixes}
+    acc_dn = {p: jnp.zeros((nz + 1, nc), dtype=dtype) for p in prefixes}
+
+    for ichunk in range(n_chunks):
+      s = ichunk * chunk
+      e = min(s + chunk, n_gpt)
+      w = e - s
+      runs = _band_runs(g2b[s:e])
+      tau = tau_int[:, s:e, :]
+      pfrac = pfrac_all[:, s:e, :]
+      b_face_g = _by_gpt_runs(runs, b_face)
+      level_src = monochromatic_two_stream.level_source(
+          pfrac[:-1] * b_face_g, pfrac[1:] * b_face_g
+      )
+      lsb, lst = level_src[:-1], level_src[1:]
+      sfc_src = pfrac[1] * _by_gpt_runs(runs, b_sfc)
+      sfc_em = np.pi * sfc_emis_col * sfc_src
+      toa_w = jnp.broadcast_to(toa_col, (w, nc))
+      refl_w = jnp.broadcast_to(sfc_refl_col, (w, nc))
+
+      z0 = jnp.zeros_like(tau)
+      gas_props = {'optical_depth': tau, 'ssa': z0, 'asymmetry_factor': z0}
+      all_sky_props = gas_props
+      if cloud_mps is not None:
+        cld_g = {
+            k: _by_gpt_runs(runs, v) for k, v in cloud_mps._by_band.items()  # pylint: disable=protected-access
+        }
+        if mask_zgc is not None:
+          cld_g = {
+              k: jnp.where(mask_zgc[:, s:e, :], v, z0) for k, v in cld_g.items()
+          }
+        all_sky_props = optics_lib.combine_optical_properties(gas_props, cld_g)
+      aer = (
+          None
+          if aerosol is None
+          else {k: _by_gpt_runs(runs, v) for k, v in aerosol.items()}
+      )
+
+      clear_props = gas_props if with_clear_sky else None
+      unique_Order: list[tuple[int, bool]] = []
+      unique_inputs: dict[tuple[int, bool], tuple[dict[str, Array], bool]] = {}
+      prefix_to_key: dict[str, tuple[int, bool]] = {}
+      for pref in prefixes:
+        pr = clear_props if pref.endswith(_CLEAR_PREFIX) else all_sky_props
+        ar = None if pref.startswith(_AEROSOL_FREE_PREFIX) else aer
+        ukey = (id(pr), ar is None)
+        prefix_to_key[pref] = ukey
+        if ukey not in unique_inputs:
+          gas_only = pr is gas_props and ar is None
+          combined = (
+              optics_lib.combine_optical_properties(pr, ar)
+              if ar is not None
+              else pr
+          )
+          unique_inputs[ukey] = (combined, gas_only)
+          unique_Order.append(ukey)
+
+      solved_chunk: dict[tuple[int, bool], tuple[Array, Array]] = {}
+      scat_keys = [uk for uk in unique_Order if not unique_inputs[uk][1]]
+      abs_keys = [uk for uk in unique_Order if unique_inputs[uk][1]]
+
+      for uk in abs_keys:
+        pr_c, _ = unique_inputs[uk]
+        cell0 = monochromatic_two_stream.lw_pure_absorption_two_stream_cell(
+            pr_c['optical_depth'], lsb, lst
+        )
+        flx0 = monochromatic_two_stream.solve_rte_absorbing_zc(
+            cell0['t_diff'], cell0['src_up'], cell0['src_down'],
+            toa_w, sfc_em, refl_w,
+        )
+        solved_chunk[uk] = (
+            jnp.sum(flx0['flux_up'], axis=-2),
+            jnp.sum(flx0['flux_down'], axis=-2),
+        )
+
+      if len(scat_keys) == 1:
+        uk = scat_keys[0]
+        pr_c, _ = unique_inputs[uk]
+        cell1 = monochromatic_two_stream.lw_cell_source_and_properties(
+            pr_c['optical_depth'], pr_c['ssa'], lsb, lst,
+            pr_c['asymmetry_factor'],
+        )
+        flx1 = monochromatic_two_stream.solve_rte_2stream_zc(
+            cell1['t_diff'], cell1['r_diff'], cell1['src_up'],
+            cell1['src_down'], toa_w, sfc_em, refl_w,
+        )
+        solved_chunk[uk] = (
+            jnp.sum(flx1['flux_up'], axis=-2),
+            jnp.sum(flx1['flux_down'], axis=-2),
+        )
+      elif len(scat_keys) > 1:
+        n_p = len(scat_keys)
+        p_tau = jnp.stack(
+            [unique_inputs[uk][0]['optical_depth'] for uk in scat_keys], axis=1
+        )
+        p_ssa = jnp.stack(
+            [unique_inputs[uk][0]['ssa'] for uk in scat_keys], axis=1
+        )
+        p_asy = jnp.stack(
+            [unique_inputs[uk][0]['asymmetry_factor'] for uk in scat_keys],
+            axis=1,
+        )
+        cell_p = monochromatic_two_stream.lw_cell_source_and_properties(
+            p_tau, p_ssa, lsb[:, jnp.newaxis], lst[:, jnp.newaxis], p_asy
+        )
+        flx_p = monochromatic_two_stream.solve_rte_2stream_zc(
+            cell_p['t_diff'], cell_p['r_diff'], cell_p['src_up'],
+            cell_p['src_down'],
+            jnp.broadcast_to(toa_w[jnp.newaxis], (n_p, w, nc)),
+            jnp.broadcast_to(sfc_em[jnp.newaxis], (n_p, w, nc)),
+            jnp.broadcast_to(refl_w[jnp.newaxis], (n_p, w, nc)),
+        )
+        sum_up = jnp.sum(flx_p['flux_up'], axis=-2)
+        sum_dn = jnp.sum(flx_p['flux_down'], axis=-2)
+        for i_p, uk in enumerate(scat_keys):
+          solved_chunk[uk] = (sum_up[:, i_p], sum_dn[:, i_p])
+
+      for pref in prefixes:
+        u_add, d_add = solved_chunk[prefix_to_key[pref]]
+        acc_up[pref] = acc_up[pref] + u_add
+        acc_dn[pref] = acc_dn[pref] + d_add
+
+    zero_halo = jnp.zeros((1, nc), dtype=dtype)
+    out_mps: dict[str, Array] = {}
+    for pref in prefixes:
+      fu = jnp.concatenate([zero_halo, acc_up[pref]], axis=0)
+      fd = jnp.concatenate([zero_halo, acc_dn[pref]], axis=0)
+      out_mps[f'{pref}flux_up'] = fu
+      out_mps[f'{pref}flux_down'] = fd
+      out_mps[f'{pref}flux_net'] = fu - fd
+    return out_mps
+
+  tau_packed = _pack_chunks(gas['optical_depth'][1:-1], 1, n_chunks, chunk)
+  pfrac_packed = _pack_chunks(gas['planck_fraction'], 1, n_chunks, chunk)
+  selector = _band_selector(
+      lookup.g_point_to_bnd, lookup.n_bnd, n_chunks, chunk, dtype
   )
   cloud = None
   if has_cloud:
@@ -1954,7 +2197,6 @@ def solve_lw_zc(
         mask_per_gpt=cloud_mask_per_gpt, per_gpt_axis=per_gpt_axis,
         tau_scale_liq=cloud_tau_scale_liq, tau_scale_ice=cloud_tau_scale_ice,
     )
-  aerosol = _aerosol_zc(aerosol_optics, nz)
 
   # The boundary conditions; see `solve_lw` for the split of `toa_flux_lw`.
   toa_flux_down = jnp.broadcast_to(
@@ -2191,6 +2433,35 @@ def solve_sw_zc(
   chunk, n_chunks, needs_mask = _column_minor_chunk_plan(
       n_gpt, gpt_chunk, nz, nc
   )
+  per_gpt_paths = (
+      cloud_path_liq_per_gpt is not None or cloud_path_ice_per_gpt is not None
+  )
+  if (
+      (
+          jax.default_backend() == 'mps'
+          or getattr(getattr(temperature, 'device', None), 'platform', None)
+          == 'mps'
+      )
+      and 1 <= nz <= 128
+      and nc >= 1
+      and not per_gpt_paths
+      and metal_kernels.is_available()
+      and not metal_kernels.has_tracer(
+          pressure, temperature, molecules, atmos_state, vmr_fields,
+          cloud_r_eff_liq, cloud_path_liq, cloud_r_eff_ice, cloud_path_ice,
+          aerosol_optics, cloud_tau_scale_liq, cloud_tau_scale_ice,
+          sfc_alb_dir, sfc_alb_dif, cloud_mask_per_gpt,
+      )
+  ):
+    return metal_kernels.solve_sw_zc_metal(
+        pressure, temperature, molecules, optics_lib, atmos_state, vmr_fields,
+        cloud_r_eff_liq, cloud_path_liq, cloud_r_eff_ice, cloud_path_ice,
+        aerosol_optics, cloud_tau_scale_liq, cloud_tau_scale_ice,
+        sfc_alb_dir, sfc_alb_dif, with_clear_sky, with_aerosol_free,
+        per_gpt_axis, cloud_mask_per_gpt,
+        _problem_prefixes(with_clear_sky, with_aerosol_free),
+        _reindex_vmr_fields,
+    )
 
   vmr = None
   if vmr_fields is not None:
@@ -2207,18 +2478,6 @@ def solve_sw_zc(
       is_lw=False,
       z_leading_output=True,
   )
-  tau_packed = _pack_chunks(gas['optical_depth'], 1, n_chunks, chunk)
-  rayleigh_packed = _pack_chunks(gas['rayleigh'], 1, n_chunks, chunk)
-  selector = _band_selector(
-      lookup.g_point_to_bnd, n_bnd, n_chunks, chunk, dtype
-  )
-  solar_fraction = jnp.asarray(optics_lib.solar_fraction_by_gpt, dtype=dtype)
-  pad = n_chunks * chunk - n_gpt
-  if pad:
-    solar_fraction = jnp.concatenate(
-        [solar_fraction, jnp.repeat(solar_fraction[-1:], pad)]
-    )
-  solar_fraction = solar_fraction.reshape(n_chunks, chunk, 1)
   irrad = _per_column(atmos_state.irrad, nc, dtype)
 
   # Night columns: see `solve_sw`. The solve is fed an overhead sun there and
@@ -2236,6 +2495,214 @@ def solve_sw_zc(
     mu = mu.reshape(1, nc)
   mu_layer = mu[jnp.newaxis] if jnp.ndim(mu) else mu
 
+  has_cloud = any(
+      p is not None
+      for p in (
+          cloud_path_liq,
+          cloud_path_ice,
+          cloud_path_liq_per_gpt,
+          cloud_path_ice_per_gpt,
+      )
+  )
+  per_gpt_paths = (
+      cloud_path_liq_per_gpt is not None or cloud_path_ice_per_gpt is not None
+  )
+  aerosol = _aerosol_zc(aerosol_optics, nz)
+
+  if (
+      jax.default_backend() == 'mps'
+      and n_chunks <= 16
+      and not per_gpt_paths
+  ):
+    tau_all = gas['optical_depth']
+    rayl_all = gas['rayleigh']
+    solar_frac_1d = jnp.asarray(optics_lib.solar_fraction_by_gpt, dtype=dtype)
+    g2b = np.asarray(lookup.g_point_to_bnd)
+
+    def _albedo_runs(albedo, name):
+      if albedo is None:
+        albedo, name = atmos_state.sfc_alb, 'sfc_alb'
+      by_band = _sw_sfc_albedo_by_band_zc(albedo, nc, n_bnd, name, dtype)
+      if by_band is not None:
+        return lambda runs, w: _by_gpt_runs(runs, by_band)
+      per_col = _per_column(albedo, nc, dtype)
+      return lambda runs, w: jnp.broadcast_to(per_col, (w, nc))
+
+    alb_dir_fn = _albedo_runs(sfc_alb_dir, 'sfc_alb_dir')
+    alb_dif_fn = _albedo_runs(sfc_alb_dif, 'sfc_alb_dif')
+
+    cloud_mps = None
+    mask_zgc = None
+    if has_cloud:
+      cloud_mps = _CloudZc(
+          optics_lib, False, nz, nc, n_chunks, chunk, dtype,
+          r_eff_liq=cloud_r_eff_liq, path_liq=cloud_path_liq,
+          r_eff_ice=cloud_r_eff_ice, path_ice=cloud_path_ice,
+          path_liq_per_gpt=None, path_ice_per_gpt=None,
+          mask_per_gpt=None, per_gpt_axis=per_gpt_axis,
+          tau_scale_liq=cloud_tau_scale_liq, tau_scale_ice=cloud_tau_scale_ice,
+      )
+      if cloud_mask_per_gpt is not None:
+        mask_zgc = _interior(
+            jnp.asarray(cloud_mask_per_gpt, dtype=jnp.bool_),
+            nz,
+            axis=1 - per_gpt_axis,
+        )
+        if per_gpt_axis == 0:
+          mask_zgc = jnp.swapaxes(mask_zgc, 0, 1)
+
+    prefixes = _problem_prefixes(with_clear_sky, with_aerosol_free)
+    acc_up = {p: jnp.zeros((nz + 1, nc), dtype=dtype) for p in prefixes}
+    acc_dn = {p: jnp.zeros((nz + 1, nc), dtype=dtype) for p in prefixes}
+    acc_dir = {p: jnp.zeros((nc,), dtype=dtype) for p in prefixes}
+
+    sz_4d = (
+        safe_zenith[:, jnp.newaxis]
+        if jnp.ndim(safe_zenith) > 0
+        else safe_zenith
+    )
+    mu_4d = (
+        mu_layer[:, jnp.newaxis] if jnp.ndim(mu_layer) > 0 else mu_layer
+    )
+
+    for ichunk in range(n_chunks):
+      s = ichunk * chunk
+      e = min(s + chunk, n_gpt)
+      w = e - s
+      runs = _band_runs(g2b[s:e])
+      tau = tau_all[:, s:e, :]
+      rayl = rayl_all[:, s:e, :]
+      frac = solar_frac_1d[s:e, jnp.newaxis]
+      toa_flux = jnp.broadcast_to(irrad * frac, (w, nc))
+      f_dir_toa = toa_flux * mu
+      albedo_dir = alb_dir_fn(runs, w)
+      albedo_dif = alb_dif_fn(runs, w)
+      zeros_w = jnp.zeros((w, nc), dtype=dtype)
+
+      gas_props = optics_lib._sw_gas_properties(tau, rayl)  # pylint: disable=protected-access
+      all_sky_props = gas_props
+      if cloud_mps is not None:
+        z0 = jnp.zeros_like(tau)
+        cld_g = {
+            k: _by_gpt_runs(runs, v) for k, v in cloud_mps._by_band.items()  # pylint: disable=protected-access
+        }
+        if mask_zgc is not None:
+          cld_g = {
+              k: jnp.where(mask_zgc[:, s:e, :], v, z0) for k, v in cld_g.items()
+          }
+        all_sky_props = optics_lib.combine_optical_properties(gas_props, cld_g)
+      aer = (
+          None
+          if aerosol is None
+          else {k: _by_gpt_runs(runs, v) for k, v in aerosol.items()}
+      )
+
+      clear_props = gas_props if with_clear_sky else None
+      unique_order: list[tuple[int, bool]] = []
+      unique_props: dict[tuple[int, bool], dict[str, Array]] = {}
+      prefix_to_key: dict[str, tuple[int, bool]] = {}
+      for pref in prefixes:
+        pr = clear_props if pref.endswith(_CLEAR_PREFIX) else all_sky_props
+        ar = None if pref.startswith(_AEROSOL_FREE_PREFIX) else aer
+        ukey = (id(pr), ar is None)
+        prefix_to_key[pref] = ukey
+        if ukey not in unique_props:
+          unique_props[ukey] = (
+              optics_lib.combine_optical_properties(pr, ar)
+              if ar is not None
+              else pr
+          )
+          unique_order.append(ukey)
+
+      solved_chunk: dict[tuple[int, bool], tuple[Array, Array, Array]] = {}
+      if len(unique_order) == 1:
+        uk = unique_order[0]
+        pr_c = unique_props[uk]
+        cell1 = monochromatic_two_stream.sw_cell_properties(
+            safe_zenith, pr_c['optical_depth'], pr_c['ssa'],
+            pr_c['asymmetry_factor'], cos_zenith=mu_layer, return_t_noscat=True,
+        )
+        f_sfc, f_bot, f_top = monochromatic_two_stream.sw_direct_beam_zc(
+            cell1['t_noscat'], f_dir_toa
+        )
+        diff1 = monochromatic_two_stream.solve_rte_2stream_zc(
+            cell1['t_diff'], cell1['r_diff'],
+            cell1['r_dir'] * f_top, cell1['t_dir'] * f_top,
+            zeros_w, albedo_dir * f_sfc, albedo_dif,
+        )
+        direct1 = jnp.concatenate([f_bot, f_dir_toa[jnp.newaxis]], axis=0)
+        solved_chunk[uk] = (
+            jnp.sum(diff1['flux_up'], axis=-2),
+            jnp.sum(diff1['flux_down'] + direct1, axis=-2),
+            jnp.sum(f_sfc, axis=-2),
+        )
+      else:
+        n_p = len(unique_order)
+        p_tau = jnp.stack(
+            [unique_props[uk]['optical_depth'] for uk in unique_order], axis=1
+        )
+        p_ssa = jnp.stack(
+            [unique_props[uk]['ssa'] for uk in unique_order], axis=1
+        )
+        p_asy = jnp.stack(
+            [unique_props[uk]['asymmetry_factor'] for uk in unique_order],
+            axis=1,
+        )
+        cell_p = monochromatic_two_stream.sw_cell_properties(
+            sz_4d, p_tau, p_ssa, p_asy, cos_zenith=mu_4d, return_t_noscat=True
+        )
+        f_dir_p = jnp.broadcast_to(f_dir_toa[jnp.newaxis], (n_p, w, nc))
+        f_sfc, f_bot, f_top = monochromatic_two_stream.sw_direct_beam_zc(
+            cell_p['t_noscat'], f_dir_p
+        )
+        diff_p = monochromatic_two_stream.solve_rte_2stream_zc(
+            cell_p['t_diff'], cell_p['r_diff'],
+            cell_p['r_dir'] * f_top, cell_p['t_dir'] * f_top,
+            jnp.zeros((n_p, w, nc), dtype=dtype),
+            albedo_dir[jnp.newaxis] * f_sfc,
+            jnp.broadcast_to(albedo_dif[jnp.newaxis], (n_p, w, nc)),
+        )
+        direct_p = jnp.concatenate([f_bot, f_dir_p[jnp.newaxis]], axis=0)
+        sum_up = jnp.sum(diff_p['flux_up'], axis=-2)
+        sum_dn = jnp.sum(diff_p['flux_down'] + direct_p, axis=-2)
+        sum_dir = jnp.sum(f_sfc, axis=-2)
+        for i_p, uk in enumerate(unique_order):
+          solved_chunk[uk] = (sum_up[:, i_p], sum_dn[:, i_p], sum_dir[i_p])
+
+      for pref in prefixes:
+        u_add, d_add, dir_add = solved_chunk[prefix_to_key[pref]]
+        acc_up[pref] = acc_up[pref] + u_add
+        acc_dn[pref] = acc_dn[pref] + d_add
+        acc_dir[pref] = acc_dir[pref] + dir_add
+
+    zero_halo = jnp.zeros((1, nc), dtype=dtype)
+    out_mps: dict[str, Array] = {}
+    for pref in prefixes:
+      fu = jnp.concatenate([zero_halo, acc_up[pref]], axis=0)
+      fd = jnp.concatenate([zero_halo, acc_dn[pref]], axis=0)
+      fn = fu - fd
+      out_mps[f'{pref}flux_up'] = jnp.where(night, jnp.zeros_like(fu), fu)
+      out_mps[f'{pref}flux_down'] = jnp.where(night, jnp.zeros_like(fd), fd)
+      out_mps[f'{pref}flux_net'] = jnp.where(night, jnp.zeros_like(fn), fn)
+      fdir = acc_dir[pref]
+      out_mps[f'{pref}flux_down_dir_sfc'] = jnp.where(
+          night, jnp.zeros_like(fdir), fdir
+      )
+    return out_mps
+
+  tau_packed = _pack_chunks(gas['optical_depth'], 1, n_chunks, chunk)
+  rayleigh_packed = _pack_chunks(gas['rayleigh'], 1, n_chunks, chunk)
+  selector = _band_selector(
+      lookup.g_point_to_bnd, n_bnd, n_chunks, chunk, dtype
+  )
+  solar_fraction = jnp.asarray(optics_lib.solar_fraction_by_gpt, dtype=dtype)
+  pad = n_chunks * chunk - n_gpt
+  if pad:
+    solar_fraction = jnp.concatenate(
+        [solar_fraction, jnp.repeat(solar_fraction[-1:], pad)]
+    )
+  solar_fraction = solar_fraction.reshape(n_chunks, chunk, 1)
+
   def albedo_by_gpt(albedo, name):
     """`albedo` (or `sfc_alb`) as a function of the chunk's band selector."""
     if albedo is None:
@@ -2248,16 +2715,6 @@ def solve_sw_zc(
 
   sfc_albedo_dir = albedo_by_gpt(sfc_alb_dir, 'sfc_alb_dir')
   sfc_albedo_dif = albedo_by_gpt(sfc_alb_dif, 'sfc_alb_dif')
-
-  has_cloud = any(
-      p is not None
-      for p in (
-          cloud_path_liq,
-          cloud_path_ice,
-          cloud_path_liq_per_gpt,
-          cloud_path_ice_per_gpt,
-      )
-  )
   cloud = None
   if has_cloud:
     cloud = _CloudZc(
@@ -2269,7 +2726,6 @@ def solve_sw_zc(
         mask_per_gpt=cloud_mask_per_gpt, per_gpt_axis=per_gpt_axis,
         tau_scale_liq=cloud_tau_scale_liq, tau_scale_ice=cloud_tau_scale_ice,
     )
-  aerosol = _aerosol_zc(aerosol_optics, nz)
   zeros_chunk = jnp.zeros((chunk, nc), dtype=dtype)
 
   def solve_chunk(ichunk, sel):

@@ -1171,15 +1171,36 @@ def _interpolate_rows_tpm(
   Returns:
     An array of shape `(*cell_shape, n)`.
   """
+  if jax.default_backend() != 'mps':
+    total = None
+    for eta_side in _SIDES:
+      for p_side in _SIDES:
+        for t_side in _SIDES:
+          ti = getattr(t_interp, f'interp_{t_side}')
+          pi = getattr(p_interp, f'interp_{p_side}')
+          mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
+          weight = (ti.weight * pi.weight) * mi.weight
+          term = table[ti.idx, pi.idx, mi.idx] * weight[..., None]
+          total = term if total is None else total + term
+    return total
+  n_t, n_p, n_eta, width = table.shape
+  flat_table = table.reshape(n_t * n_p * n_eta, width)
+  tp_bases = {}
+  tp_weights = {}
+  for p_side in _SIDES:
+    pi = getattr(p_interp, f'interp_{p_side}')
+    for t_side in _SIDES:
+      ti = getattr(t_interp, f'interp_{t_side}')
+      tp_bases[(t_side, p_side)] = (ti.idx * n_p + pi.idx) * n_eta
+      tp_weights[(t_side, p_side)] = ti.weight * pi.weight
   total = None
   for eta_side in _SIDES:
     for p_side in _SIDES:
       for t_side in _SIDES:
-        ti = getattr(t_interp, f'interp_{t_side}')
-        pi = getattr(p_interp, f'interp_{p_side}')
         mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
-        weight = (ti.weight * pi.weight) * mi.weight
-        term = table[ti.idx, pi.idx, mi.idx] * weight[..., None]
+        weight = tp_weights[(t_side, p_side)] * mi.weight
+        flat_idx = tp_bases[(t_side, p_side)] + mi.idx
+        term = flat_table[flat_idx] * weight[..., None]
         total = term if total is None else total + term
   return total
 
@@ -1196,6 +1217,26 @@ def _interpolate_rows_te(
   tables. With `leading_idx`, the table has one more leading axis that each
   cell indexes with `leading_idx` (the Rayleigh table's lower/upper half).
   """
+  if jax.default_backend() != 'mps':
+    total = None
+    for eta_side in _SIDES:
+      for t_side in _SIDES:
+        ti = getattr(t_interp, f'interp_{t_side}')
+        mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
+        weight = ti.weight * mi.weight
+        if leading_idx is None:
+          rows = table[ti.idx, mi.idx]
+        else:
+          rows = table[leading_idx, ti.idx, mi.idx]
+        term = rows * weight[..., None]
+        total = term if total is None else total + term
+    return total
+  if leading_idx is None:
+    n_t, n_eta, width = table.shape
+    flat_table = table.reshape(n_t * n_eta, width)
+  else:
+    n_lead, n_t, n_eta, width = table.shape
+    flat_table = table.reshape(n_lead * n_t * n_eta, width)
   total = None
   for eta_side in _SIDES:
     for t_side in _SIDES:
@@ -1203,9 +1244,10 @@ def _interpolate_rows_te(
       mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
       weight = ti.weight * mi.weight
       if leading_idx is None:
-        rows = table[ti.idx, mi.idx]
+        flat_idx = ti.idx * n_eta + mi.idx
       else:
-        rows = table[leading_idx, ti.idx, mi.idx]
+        flat_idx = (leading_idx * n_t + ti.idx) * n_eta + mi.idx
+      rows = flat_table[flat_idx]
       term = rows * weight[..., None]
       total = term if total is None else total + term
   return total
@@ -1549,6 +1591,330 @@ def compute_rayleigh_optical_depth_all_gpts(
     )
     pieces.append((factor * molecules / _M2_TO_CM2_FACTOR)[..., None] * rayl)
   return _assemble_gpts(pieces, groups)
+
+
+class _PackedGatherGroup(NamedTuple):
+  """Contiguous pre-sliced tables for one band group's all-g-point gather."""
+
+  bands: tuple[int, ...]
+  width: int
+  # `(n_t * n_p * n_eta, 2 * width)` for LW `[kmajor, planck_fraction]`,
+  # `(n_t * n_p * n_eta, width)` for SW `kmajor`.
+  major_table: Array
+  # `(n_t * n_eta, sum_minor_widths [+ 2 * width for SW Rayleigh])`, or `None`.
+  te_table: Array | None
+  slots: tuple[_MinorSlot, ...]
+
+
+class _PackedGatherPlan(NamedTuple):
+  """Static table layout for `compute_all_gpts_gather`."""
+
+  groups: tuple[_PackedGatherGroup, ...]
+  band_widths: dict[int, int]
+  ordered_bands: tuple[int, ...]
+  inv_order: np.ndarray | None
+  n_t: int
+  n_p: int
+  n_eta: int
+  is_lw: bool
+
+
+_PACKED_PLAN_CACHE: dict[tuple[int, bool], tuple[object, _PackedGatherPlan]] = {}
+
+
+def _build_packed_gather_plan(
+    lookup: AbstractLookupGasOptics, is_lw: bool, *, use_numpy: bool = False
+) -> _PackedGatherPlan:
+  """Pack per-group major, Planck, minor, and Rayleigh tables contiguously."""
+  n_t, n_p, n_eta, _ = lookup.kmajor.shape
+  n_tpe = n_t * n_p * n_eta
+  n_te = n_t * n_eta
+  groups = band_groups(lookup)
+  lims = np.asarray(lookup.bnd_lims_gpt)
+  band_widths = {
+      b: _band_gpt_range(lookup, b).size for g in groups for b in g.bands
+  }
+  ordered_bands = tuple(sorted(band_widths, key=lambda b: int(lims[b, 0])))
+  band_order = np.concatenate(
+      [_band_gpt_range(lookup, b) for b in ordered_bands]
+  )
+  inv_order = (
+      None
+      if np.array_equal(band_order, np.arange(band_order.size))
+      else np.argsort(band_order)
+  )
+
+  packed_groups = []
+  for g in groups:
+    width = g.gpts.size
+    if use_numpy:
+      kmaj_src = np.asarray(lookup.kmajor)
+      kmaj = _group_columns(lookup, kmaj_src, g).reshape(n_tpe, width)
+      if is_lw:
+        lkp_lw = lookup  # LookupGasOpticsLongwave
+        pfrac_src = np.asarray(lkp_lw.planck_fraction)
+        pfrac = _group_columns(lkp_lw, pfrac_src, g).reshape(n_tpe, width)
+        major_table = np.concatenate([kmaj, pfrac], axis=-1)
+      else:
+        major_table = kmaj
+    else:
+      kmaj = _group_columns(lookup, lookup.kmajor, g).reshape(n_tpe, width)
+      if is_lw:
+        lkp_lw = lookup  # LookupGasOpticsLongwave
+        pfrac = _group_columns(lkp_lw, lkp_lw.planck_fraction, g).reshape(
+            n_tpe, width
+        )
+        major_table = jnp.concatenate([kmaj, pfrac], axis=-1)
+      else:
+        major_table = kmaj
+
+    te_cols = []
+    slots = []
+    kminor_lo = (
+        np.asarray(lookup.kminor_lower) if use_numpy else lookup.kminor_lower
+    )
+    kminor_up = (
+        np.asarray(lookup.kminor_upper) if use_numpy else lookup.kminor_upper
+    )
+    for b in g.bands:
+      for slot in _minor_slot_meta(lookup, b):
+        tbl = kminor_lo if slot.is_lower else kminor_up
+        te_cols.append(
+            tbl[..., slot.shift : slot.shift + slot.width].reshape(
+                n_te, slot.width
+            )
+        )
+        slots.append(slot)
+    if not is_lw:
+      lkp_sw = lookup  # LookupGasOpticsShortwave
+      rayl_lo = (
+          np.asarray(lkp_sw.rayl_lower) if use_numpy else lkp_sw.rayl_lower
+      )
+      rayl_up = (
+          np.asarray(lkp_sw.rayl_upper) if use_numpy else lkp_sw.rayl_upper
+      )
+      te_cols.append(_group_columns(lkp_sw, rayl_lo, g).reshape(n_te, width))
+      te_cols.append(_group_columns(lkp_sw, rayl_up, g).reshape(n_te, width))
+    cat_fn = np.concatenate if use_numpy else jnp.concatenate
+    te_table = cat_fn(te_cols, axis=-1) if te_cols else None
+    packed_groups.append(
+        _PackedGatherGroup(
+            bands=g.bands,
+            width=width,
+            major_table=major_table,
+            te_table=te_table,
+            slots=tuple(slots),
+        )
+    )
+  return _PackedGatherPlan(
+      groups=tuple(packed_groups),
+      band_widths=band_widths,
+      ordered_bands=ordered_bands,
+      inv_order=inv_order,
+      n_t=n_t,
+      n_p=n_p,
+      n_eta=n_eta,
+      is_lw=is_lw,
+  )
+
+
+def _get_packed_gather_plan(
+    lookup: AbstractLookupGasOptics, is_lw: bool
+) -> _PackedGatherPlan:
+  """Return cached `_PackedGatherPlan` when `lookup` holds concrete arrays."""
+  tables = [lookup.kmajor, lookup.kminor_lower, lookup.kminor_upper]
+  if is_lw:
+    tables.append(lookup.planck_fraction)
+  else:
+    tables.extend([lookup.rayl_lower, lookup.rayl_upper])
+  if any(isinstance(t, jax.core.Tracer) for t in tables):
+    return _build_packed_gather_plan(lookup, is_lw)
+  key = (id(lookup), is_lw)
+  cached = _PACKED_PLAN_CACHE.get(key)
+  if cached is not None and cached[0] is lookup:
+    return cached[1]
+  in_trace = isinstance(jnp.zeros(()), jax.core.Tracer)
+  plan = _build_packed_gather_plan(lookup, is_lw, use_numpy=in_trace)
+  _PACKED_PLAN_CACHE[key] = (lookup, plan)
+  return plan
+
+
+def compute_all_gpts_gather(
+    lookup: AbstractLookupGasOptics,
+    vmr_lib: LookupVolumeMixingRatio,
+    molecules: Array,
+    temperature: Array,
+    p: Array,
+    vmr_fields: dict[int, Array] | None = None,
+    interp: CellInterpolation | None = None,
+    *,
+    is_lw: bool,
+    z_leading_output: bool = False,
+) -> tuple[Array, Array]:
+  """Fused row-gather evaluation of all-g-point gas optics on CPU/GPU/MPS.
+
+  Packs `[kmajor, planck_fraction]` per band group so both quantities share a
+  single 8-corner gather, and packs all minor-absorber intervals (plus the SW
+  Rayleigh tables) of each group into one contiguous `(n_t * n_eta, width)`
+  table so 4 corner gathers evaluate every minor contributor of the group at
+  once. Preserves exact floating-point sum order of the separate evaluations.
+  """
+  if interp is None:
+    interp = CellInterpolation(lookup, vmr_lib, temperature, p, vmr_fields)
+  plan = _get_packed_gather_plan(lookup, is_lw)
+  n_p, n_eta = plan.n_p, plan.n_eta
+  dry_factor = _dry_factor(lookup, vmr_fields)
+  mol_cm2 = (molecules / _M2_TO_CM2_FACTOR)[..., None]
+  is_lower_atmos = p > lookup.p_ref_tropo
+  p_over_t = _PASCAL_TO_HPASCAL_FACTOR * p / temperature
+
+  t_interp = interp.t_interp
+  p_interp = interp.p_interp
+  tp_bases = {}
+  tp_weights = {}
+  for p_side in _SIDES:
+    pi = getattr(p_interp, f'interp_{p_side}')
+    for t_side in _SIDES:
+      ti = getattr(t_interp, f'interp_{t_side}')
+      tp_bases[(t_side, p_side)] = (ti.idx * n_p + pi.idx) * n_eta
+      tp_weights[(t_side, p_side)] = ti.weight * pi.weight
+
+  if is_lw:
+    t_clamped, p_clamped = interp.clamped()
+    tp_weights_c = {}
+    for p_side in _SIDES:
+      pi = getattr(p_clamped, f'interp_{p_side}')
+      for t_side in _SIDES:
+        ti = getattr(t_clamped, f'interp_{t_side}')
+        tp_weights_c[(t_side, p_side)] = ti.weight * pi.weight
+  else:
+    rayl_factor = (
+        1.0 + vmr_fields[lookup.idx_h2o]
+        if vmr_fields is not None and lookup.idx_h2o in vmr_fields
+        else 1.0
+    )
+    rayl_scale = (rayl_factor * molecules / _M2_TO_CM2_FACTOR)[..., None]
+    is_tropo1 = (interp.tropo_idx == 1)[..., None]
+
+  t_bases = {
+      t_side: getattr(t_interp, f'interp_{t_side}').idx * n_eta
+      for t_side in _SIDES
+  }
+  t_weights = {
+      t_side: getattr(t_interp, f'interp_{t_side}').weight for t_side in _SIDES
+  }
+
+  tau_by_band: dict[int, Array] = {}
+  sec_by_band: dict[int, Array] = {}
+  slot_scale_cache: dict[tuple[bool, int, int, bool, bool], Array] = {}
+
+  for grp in plan.groups:
+    ibnd0 = grp.bands[0]
+    width = grp.width
+    major_table = jnp.asarray(grp.major_table)
+    mix_unscaled = {s: interp.mix(ibnd0, s, False) for s in _SIDES}
+    mix_scaled = {s: interp.mix(ibnd0, s, True) for s in _SIDES}
+
+    if is_lw:
+      tot_maj = None
+      tot_pf = None
+      for eta_side in _SIDES:
+        for p_side in _SIDES:
+          for t_side in _SIDES:
+            mi_s = getattr(mix_scaled[t_side], f'interp_{eta_side}')
+            mi_u = getattr(mix_unscaled[t_side], f'interp_{eta_side}')
+            flat_idx = tp_bases[(t_side, p_side)] + mi_u.idx
+            rows = major_table[flat_idx]
+            w_m = (tp_weights[(t_side, p_side)] * mi_s.weight)[..., None]
+            w_p = (tp_weights_c[(t_side, p_side)] * mi_u.weight)[..., None]
+            term_m = rows[..., :width] * w_m
+            term_p = rows[..., width:] * w_p
+            tot_maj = term_m if tot_maj is None else tot_maj + term_m
+            tot_pf = term_p if tot_pf is None else tot_pf + term_p
+      major = mol_cm2 * optics_utils.floor_at_zero(tot_maj)
+      second = tot_pf
+    else:
+      tot_maj = None
+      for eta_side in _SIDES:
+        for p_side in _SIDES:
+          for t_side in _SIDES:
+            mi_s = getattr(mix_scaled[t_side], f'interp_{eta_side}')
+            flat_idx = tp_bases[(t_side, p_side)] + mi_s.idx
+            w_m = (tp_weights[(t_side, p_side)] * mi_s.weight)[..., None]
+            term_m = major_table[flat_idx] * w_m
+            tot_maj = term_m if tot_maj is None else tot_maj + term_m
+      major = mol_cm2 * optics_utils.floor_at_zero(tot_maj)
+
+    raw_te_pos = None
+    if grp.te_table is not None:
+      te_table = jnp.asarray(grp.te_table)
+      raw_te = None
+      for eta_side in _SIDES:
+        for t_side in _SIDES:
+          mi_u = getattr(mix_unscaled[t_side], f'interp_{eta_side}')
+          flat_idx = t_bases[t_side] + mi_u.idx
+          w_te = (t_weights[t_side] * mi_u.weight)[..., None]
+          term_te = te_table[flat_idx] * w_te
+          raw_te = term_te if raw_te is None else raw_te + term_te
+      raw_te_pos = optics_utils.floor_at_zero(raw_te)
+
+    minor_by_band: dict[int, Array] = {}
+    off = 0
+    for slot in grp.slots:
+      s_key = (
+          slot.is_lower,
+          slot.gas,
+          slot.scaling_gas,
+          slot.scales_with_density,
+          slot.by_complement,
+      )
+      if s_key not in slot_scale_cache:
+        scaling = _minor_scaling(
+            lookup, vmr_lib, vmr_fields, molecules, p_over_t, dry_factor, slot
+        )
+        side_mask_2d = is_lower_atmos if slot.is_lower else ~is_lower_atmos
+        slot_scale_cache[s_key] = jnp.where(side_mask_2d, scaling, 0.0)[
+            ..., None
+        ]
+      term = raw_te_pos[..., off : off + slot.width] * slot_scale_cache[s_key]
+      off += slot.width
+      minor_by_band[slot.band] = (
+          term
+          if slot.band not in minor_by_band
+          else minor_by_band[slot.band] + term
+      )
+
+    if not is_lw:
+      r_lo = raw_te_pos[..., off : off + width]
+      r_hi = raw_te_pos[..., off + width : off + 2 * width]
+      second = rayl_scale * jnp.where(is_tropo1, r_hi, r_lo)
+
+    start = 0
+    for b in grp.bands:
+      wb = plan.band_widths[b]
+      maj_b = major[..., start : start + wb]
+      tau_by_band[b] = (
+          minor_by_band[b] + maj_b if b in minor_by_band else maj_b
+      )
+      sec_by_band[b] = second[..., start : start + wb]
+      start += wb
+
+  tau_all = jnp.concatenate(
+      [tau_by_band[b] for b in plan.ordered_bands], axis=-1
+  )
+  sec_all = jnp.concatenate(
+      [sec_by_band[b] for b in plan.ordered_bands], axis=-1
+  )
+  if plan.inv_order is not None:
+    tau_all = jnp.concatenate(
+        [tau_all[..., int(i) : int(i) + 1] for i in plan.inv_order], axis=-1
+    )
+    sec_all = jnp.concatenate(
+        [sec_all[..., int(i) : int(i) + 1] for i in plan.inv_order], axis=-1
+    )
+  if z_leading_output and temperature.ndim == 2:
+    return jnp.swapaxes(tau_all, 1, 2), jnp.swapaxes(sec_all, 1, 2)
+  return jnp.moveaxis(tau_all, -1, 0), jnp.moveaxis(sec_all, -1, 0)
 
 
 # ---------------------------------------------------------------------------

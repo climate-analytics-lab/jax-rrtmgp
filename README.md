@@ -102,6 +102,19 @@ a T63L47 call as two such blocks measured 222 ms (265 ms at `gpt_chunk=16`).
 Do not `vmap` the solve: its data-dependent branches become selects that run
 both sides (measured 3.5x the cost of the same solves one after another).
 
+**Apple Silicon Metal (`mps`).** On Apple Silicon unified memory, when `mlx`
+is installed and the column-minor solve (`RRTMGP.compute_heating_rate_zc`,
+`two_stream.solve_lw_zc` or `solve_sw_zc`) runs concretely on `mps`,
+`rrtmgp.rte.metal_kernels` fuses correlated-k gas interpolation, Planck and
+cloud/aerosol mixing, two-stream cell properties, Shonk-Hogan adding
+recurrences and spectral reduction into coalesced `(32, 8)` Metal kernels with
+zero-copy DLPack input sharing, Gray-code problem sharing across all-sky /
+clear-sky / aerosol-free twins, and sunlit-column compaction in the shortwave
+(measured ~280 ms for a full LW + SW + clear-sky McICA call at T63L47 on a
+10-core Apple M4 GPU). Any `jax.jit` or autodiff (`jax.grad` / `jax.jvp` /
+`jax.vjp`) trace, or an `mps` environment without `mlx`, automatically falls
+back to the pure-JAX `mps` path.
+
 **Table lookups.** `RRTMGP_LOOKUP_IMPL=gather|matmul` (or
 `optics_utils.set_lookup_impl`) selects how the per-g-point gas-optics tables
 are read: by direct indexing (the default) or by one-hot contractions. Making

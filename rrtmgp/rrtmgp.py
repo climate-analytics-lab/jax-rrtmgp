@@ -15,6 +15,7 @@
 """Implementation of a radiative transfer solver."""
 
 import dataclasses
+import functools
 from collections.abc import Sequence
 from typing import TypeAlias
 
@@ -29,6 +30,7 @@ from rrtmgp.optics import atmospheric_state
 from rrtmgp.optics import lookup_volume_mixing_ratio
 from rrtmgp.optics import optics
 from rrtmgp.rte import longwave_noscat
+from rrtmgp.rte import metal_kernels
 from rrtmgp.rte import two_stream
 
 Array: TypeAlias = jax.Array
@@ -126,6 +128,8 @@ class RRTMGP:
         radiative_transfer_cfg.save_lw_sw_heating_rates
     )
     self._do_clear_sky = radiative_transfer_cfg.do_clear_sky
+    self._zc_prep_jit = None
+    self._zc_outputs_jit = None
 
     # Load and store the atmospheric gas concentrations.
     self.atmospheric_state = atmospheric_state.from_config(
@@ -660,22 +664,60 @@ class RRTMGP:
     )
     axis = 0
     atm_state = self._atmospheric_state(zenith, irrad, sfc_alb, sfc_emis)
-    temperature = _fill_halo(temperature, axis)
-    # See `compute_heating_rate` for the clipping.
-    q_t = jnp.clip(q_t, 0.0, None)
-    q_c = jnp.zeros_like(q_t) if q_c is None else jnp.clip(q_c, 0.0, None)
-    vmr_fields = self._vmr_fields(atm_state, p_ref_zc, vmr_fields, q_t, q_c)
-    molecules_per_area = _air_molecules_per_area(
-        p_ref_zc, vmr_fields['h2o'], axis
-    )
     with_clear_sky = self._do_clear_sky or clear_sky_fluxes
     with_aerosol_free = aerosol_free_fluxes
-
     h = self._dz if dz_zc is None else dz_zc
-    if cloud_path_liq is None and q_liq is not None and rho_zc is not None:
-      cloud_path_liq = rho_zc * jnp.clip(q_liq, 0.0, None) * h
-    if cloud_path_ice is None and q_ice is not None and rho_zc is not None:
-      cloud_path_ice = rho_zc * jnp.clip(q_ice, 0.0, None) * h
+
+    use_mps_jit = (
+        (
+            jax.default_backend() == 'mps'
+            or getattr(getattr(temperature, 'device', None), 'platform', None)
+            == 'mps'
+        )
+        and not metal_kernels.has_tracer(
+            q_t, q_c, temperature, p_ref_zc, vmr_fields,
+            cloud_path_liq, cloud_path_ice, rho_zc, q_liq, q_ice, h,
+        )
+    )
+    if use_mps_jit:
+      if self._zc_prep_jit is None:
+        def _prep_zc(
+            temp_in, qt_in, qc_in, pref_in, vmr_in,
+            cpliq_in, cpice_in, rho_in, qliq_in, qice_in, h_in,
+        ):
+          t_f = _fill_halo(temp_in, 0)
+          qt_c = jnp.clip(qt_in, 0.0, None)
+          qc_c = jnp.zeros_like(qt_c) if qc_in is None else jnp.clip(qc_in, 0.0, None)
+          vmr_f = self._vmr_fields(self.atmospheric_state, pref_in, vmr_in, qt_c, qc_c)
+          mol_f = _air_molecules_per_area(pref_in, vmr_f['h2o'], 0)
+          if cpliq_in is None and qliq_in is not None and rho_in is not None:
+            cpliq_in = rho_in * jnp.clip(qliq_in, 0.0, None) * h_in
+          if cpice_in is None and qice_in is not None and rho_in is not None:
+            cpice_in = rho_in * jnp.clip(qice_in, 0.0, None) * h_in
+          return t_f, qt_c - qc_c, vmr_f, mol_f, cpliq_in, cpice_in
+
+        self._zc_prep_jit = jax.jit(_prep_zc)
+      (
+          temperature, q_v, vmr_fields, molecules_per_area,
+          cloud_path_liq, cloud_path_ice,
+      ) = self._zc_prep_jit(
+          temperature, q_t, q_c, p_ref_zc, vmr_fields,
+          cloud_path_liq, cloud_path_ice, rho_zc, q_liq, q_ice, h,
+      )
+    else:
+      temperature = _fill_halo(temperature, axis)
+      # See `compute_heating_rate` for the clipping.
+      q_t = jnp.clip(q_t, 0.0, None)
+      q_c = jnp.zeros_like(q_t) if q_c is None else jnp.clip(q_c, 0.0, None)
+      q_v = q_t - q_c
+      vmr_fields = self._vmr_fields(atm_state, p_ref_zc, vmr_fields, q_t, q_c)
+      molecules_per_area = _air_molecules_per_area(
+          p_ref_zc, vmr_fields['h2o'], axis
+      )
+      if cloud_path_liq is None and q_liq is not None and rho_zc is not None:
+        cloud_path_liq = rho_zc * jnp.clip(q_liq, 0.0, None) * h
+      if cloud_path_ice is None and q_ice is not None and rho_zc is not None:
+        cloud_path_ice = rho_zc * jnp.clip(q_ice, 0.0, None) * h
 
     common = dict(
         cloud_r_eff_liq=cloud_r_eff_liq,
@@ -689,8 +731,27 @@ class RRTMGP:
         with_aerosol_free=with_aerosol_free,
         per_gpt_axis=per_gpt_axis,
     )
-    with jax.named_scope('lw'):
-      lw_fluxes = two_stream.solve_lw_zc(
+    nzh_m, nc_m = temperature.shape
+    nz_m = nzh_m - 2
+    if (
+        use_mps_jit
+        and lw_solver == two_stream.LW_SOLVER_TWO_STREAM
+        and 1 <= nz_m <= 128
+        and nc_m >= 1
+        and cloud_path_liq_lw_per_gpt is None
+        and cloud_path_ice_lw_per_gpt is None
+        and cloud_path_liq_sw_per_gpt is None
+        and cloud_path_ice_sw_per_gpt is None
+        and metal_kernels.is_available()
+        and not metal_kernels.has_tracer(
+            atm_state, sfc_temperature, cloud_r_eff_liq, cloud_r_eff_ice,
+            aerosol_optics_lw, aerosol_optics_sw,
+            cloud_tau_scale_liq, cloud_tau_scale_ice,
+            sfc_alb_dir, sfc_alb_dif,
+            cloud_mask_lw_per_gpt, cloud_mask_sw_per_gpt,
+        )
+    ):
+      lw_fluxes, sw_fluxes = metal_kernels.solve_lw_sw_zc_metal(
           p_ref_zc,
           temperature,
           molecules_per_area,
@@ -698,31 +759,75 @@ class RRTMGP:
           atm_state,
           vmr_fields,
           sfc_temperature,
-          cloud_path_liq_per_gpt=cloud_path_liq_lw_per_gpt,
-          cloud_path_ice_per_gpt=cloud_path_ice_lw_per_gpt,
-          aerosol_optics=aerosol_optics_lw,
-          lw_solver=lw_solver,
-          lw_secant=lw_secant,
-          cloud_mask_per_gpt=cloud_mask_lw_per_gpt,
-          **common,
+          cloud_r_eff_liq,
+          cloud_path_liq,
+          cloud_r_eff_ice,
+          cloud_path_ice,
+          aerosol_optics_lw,
+          aerosol_optics_sw,
+          cloud_tau_scale_liq,
+          cloud_tau_scale_ice,
+          sfc_alb_dir,
+          sfc_alb_dif,
+          with_clear_sky,
+          with_aerosol_free,
+          per_gpt_axis,
+          cloud_mask_lw_per_gpt,
+          cloud_mask_sw_per_gpt,
+          two_stream._problem_prefixes(with_clear_sky, with_aerosol_free),  # pylint: disable=protected-access
+          two_stream._reindex_vmr_fields,  # pylint: disable=protected-access
       )
-    with jax.named_scope('sw'):
-      sw_fluxes = two_stream.solve_sw_zc(
-          p_ref_zc,
-          temperature,
-          molecules_per_area,
-          self.optics_lib,
-          atm_state,
-          vmr_fields,
-          cloud_path_liq_per_gpt=cloud_path_liq_sw_per_gpt,
-          cloud_path_ice_per_gpt=cloud_path_ice_sw_per_gpt,
-          aerosol_optics=aerosol_optics_sw,
-          sfc_alb_dir=sfc_alb_dir,
-          sfc_alb_dif=sfc_alb_dif,
-          cloud_mask_per_gpt=cloud_mask_sw_per_gpt,
-          **common,
+    else:
+      with jax.named_scope('lw'):
+        lw_fluxes = two_stream.solve_lw_zc(
+            p_ref_zc,
+            temperature,
+            molecules_per_area,
+            self.optics_lib,
+            atm_state,
+            vmr_fields,
+            sfc_temperature,
+            cloud_path_liq_per_gpt=cloud_path_liq_lw_per_gpt,
+            cloud_path_ice_per_gpt=cloud_path_ice_lw_per_gpt,
+            aerosol_optics=aerosol_optics_lw,
+            lw_solver=lw_solver,
+            lw_secant=lw_secant,
+            cloud_mask_per_gpt=cloud_mask_lw_per_gpt,
+            **common,
+        )
+      with jax.named_scope('sw'):
+        sw_fluxes = two_stream.solve_sw_zc(
+            p_ref_zc,
+            temperature,
+            molecules_per_area,
+            self.optics_lib,
+            atm_state,
+            vmr_fields,
+            cloud_path_liq_per_gpt=cloud_path_liq_sw_per_gpt,
+            cloud_path_ice_per_gpt=cloud_path_ice_sw_per_gpt,
+            aerosol_optics=aerosol_optics_sw,
+            sfc_alb_dir=sfc_alb_dir,
+            sfc_alb_dif=sfc_alb_dif,
+            cloud_mask_per_gpt=cloud_mask_sw_per_gpt,
+            **common,
+        )
+    if use_mps_jit:
+      if self._zc_outputs_jit is None:
+        self._zc_outputs_jit = functools.partial(
+            jax.jit, static_argnames=('with_clear_sky', 'with_aerosol_free'),
+        )(
+            lambda lw_f, sw_f, p_in, qv_in, *, with_clear_sky, with_aerosol_free: (
+                self._outputs(
+                    lw_f, sw_f, p_in, qv_in,
+                    with_clear_sky, with_aerosol_free, 0,
+                )
+            )
+        )
+      return self._zc_outputs_jit(
+          lw_fluxes, sw_fluxes, p_ref_zc, q_v,
+          with_clear_sky=with_clear_sky, with_aerosol_free=with_aerosol_free,
       )
     return self._outputs(
-        lw_fluxes, sw_fluxes, p_ref_zc, q_t - q_c, with_clear_sky,
+        lw_fluxes, sw_fluxes, p_ref_zc, q_v, with_clear_sky,
         with_aerosol_free, axis,
     )
