@@ -17,12 +17,13 @@
 On Apple Silicon unified memory (`mps` backend), evaluating correlated-k gas
 optics (`kmajor`, `planck_fraction`, `kminor`, `rayleigh`) and the two-stream
 cell properties + Shonk-Hogan adding recurrences across separate array kernels
-materializes hundreds of gigabytes of `(nz, n_gpt, nc)` intermediate tensors
-across a 120 GB/s memory bus. This module fuses gas-optics table interpolation,
-cloud/aerosol mixing, two-stream cell properties, vertical adding recurrences,
-and spectral reduction into coalesced Metal compute kernels (`32` contiguous
-columns per SIMD-group) with thread-private vertical state and zero global
-scratch buffers, reproducing the pure-JAX `solve_lw_zc` / `solve_sw_zc` outputs
+moves many `(nz, n_gpt, nc)` intermediate tensors through a 120 GB/s memory
+bus. This module fuses gas-optics table interpolation, cloud/aerosol mixing,
+two-stream cell properties, vertical adding recurrences, and spectral reduction
+into coalesced Metal compute kernels (`32` contiguous columns per SIMD-group)
+that never materialize an `(nz, n_gpt, nc)` tensor: per-g-point optics stay in
+registers, and the adding workspace covers only the 8 g-points of a
+threadgroup. They reproduce the pure-JAX `solve_lw_zc` / `solve_sw_zc` outputs
 to float32 rounding (~1e-4 W/m^2).
 
 Used only for concrete (non-traced) forward evaluations on `mps`; any `jax.jit`
@@ -31,6 +32,7 @@ implementation in `two_stream.py`.
 """
 
 from collections.abc import Mapping
+import dataclasses
 from typing import Any
 
 import jax
@@ -47,11 +49,22 @@ except Exception:  # pylint: disable=broad-exception-caught
   mx = None  # type: ignore[assignment]
   _MLX_AVAILABLE = False
 
+# Per-process caches. Table caches are keyed on `id()` of a lookup or optics
+# object and hold that object, so its id cannot be reused while cached.
 _METAL_GAS_TABLES: dict[tuple[int, bool], tuple[object, dict[str, Any]]] = {}
 _SOLAR_FRAC_CACHE: dict[int, tuple[object, Any]] = {}
+_PLANCK_TABLE_CACHE: dict[int, tuple[object, Any, float, float, int, int]] = {}
+_CLOUD_TABLE_CACHE: dict[
+    tuple[int, bool],
+    tuple[object, Any, Any, tuple[float, ...], int, int, int],
+] = {}
 _COMPILED_KERNELS: dict[tuple[Any, ...], Any] = {}
 _COMPILED_INTERP: dict[tuple[Any, ...], Any] = {}
 _UNPACK_CACHE: dict[tuple[bool, int, Any], Any] = {}
+_LWSW_UNPACK_CACHE: dict[tuple[int, int, Any], Any] = {}
+_LW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
+_SW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
+_LWSW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
 
 
 def _as_f32_np(x: Any) -> np.ndarray:
@@ -70,70 +83,59 @@ def _get_solar_frac_mx(optics_lib: Any) -> Any:
   return arr_mx
 
 
+def _lw_problems(summed: jax.Array, n_probs: int, out_dtype: Any):
+  """`(flux_up, flux_down, flux_net)` per problem, halo row restored."""
+  padded = jnp.pad(summed, ((0, 0), (1, 0), (0, 0))).astype(out_dtype)
+  out = []
+  for p_idx in range(n_probs):
+    fu = padded[2 * p_idx]
+    fd = padded[2 * p_idx + 1]
+    out.append((fu, fd, fu - fd))
+  return tuple(out)
+
+
+def _sw_problems(
+    flux: jax.Array, dir_sfc: jax.Array, n_probs: int, out_dtype: Any
+):
+  """`_lw_problems` plus each problem's `flux_down_dir_sfc`."""
+  dir_cast = dir_sfc.astype(out_dtype)
+  return tuple(
+      (*fluxes, dir_cast[p_idx])
+      for p_idx, fluxes in enumerate(_lw_problems(flux, n_probs, out_dtype))
+  )
+
+
 def _get_flux_unpack_jit(is_lw: bool, n_probs: int, out_dtype: Any):
   key = (is_lw, n_probs, jnp.dtype(out_dtype))
   fn = _UNPACK_CACHE.get(key)
-  if fn is not None:
-    return fn
-
-  if is_lw:
-    @jax.jit
-    def _unpack_lw(summed_j):
-      padded = jnp.pad(summed_j, ((0, 0), (1, 0), (0, 0))).astype(out_dtype)
-      out = []
-      for p_idx in range(n_probs):
-        fu = padded[2 * p_idx]
-        fd = padded[2 * p_idx + 1]
-        out.append((fu, fd, fu - fd))
-      return tuple(out)
-
-    _UNPACK_CACHE[key] = _unpack_lw
-    return _unpack_lw
-
-  @jax.jit
-  def _unpack_sw(flux_j, dir_j):
-    padded = jnp.pad(flux_j, ((0, 0), (1, 0), (0, 0))).astype(out_dtype)
-    dir_cast = dir_j.astype(out_dtype)
-    out = []
-    for p_idx in range(n_probs):
-      fu = padded[2 * p_idx]
-      fd = padded[2 * p_idx + 1]
-      out.append((fu, fd, fu - fd, dir_cast[p_idx]))
-    return tuple(out)
-
-  _UNPACK_CACHE[key] = _unpack_sw
-  return _unpack_sw
-
-
-_LWSW_UNPACK_CACHE: dict[tuple[int, int, Any], Any] = {}
-_LWSW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
+  if fn is None:
+    if is_lw:
+      fn = jax.jit(lambda summed: _lw_problems(summed, n_probs, out_dtype))
+    else:
+      fn = jax.jit(
+          lambda flux, dir_sfc: _sw_problems(flux, dir_sfc, n_probs, out_dtype)
+      )
+    _UNPACK_CACHE[key] = fn
+  return fn
 
 
 def _get_lw_sw_flux_unpack_jit(n_probs_lw: int, n_probs_sw: int, out_dtype: Any):
   key = (n_probs_lw, n_probs_sw, jnp.dtype(out_dtype))
   fn = _LWSW_UNPACK_CACHE.get(key)
-  if fn is not None:
-    return fn
+  if fn is None:
+    fn = jax.jit(
+        lambda lw_summed, sw_flux, sw_dir: (
+            _lw_problems(lw_summed, n_probs_lw, out_dtype),
+            _sw_problems(sw_flux, sw_dir, n_probs_sw, out_dtype),
+        )
+    )
+    _LWSW_UNPACK_CACHE[key] = fn
+  return fn
 
-  @jax.jit
-  def _unpack_both(lw_summed_j, sw_flux_j, sw_dir_j):
-    lw_pad = jnp.pad(lw_summed_j, ((0, 0), (1, 0), (0, 0))).astype(out_dtype)
-    lw_out = []
-    for p_idx in range(n_probs_lw):
-      fu = lw_pad[2 * p_idx]
-      fd = lw_pad[2 * p_idx + 1]
-      lw_out.append((fu, fd, fu - fd))
-    sw_pad = jnp.pad(sw_flux_j, ((0, 0), (1, 0), (0, 0))).astype(out_dtype)
-    sw_dir = sw_dir_j.astype(out_dtype)
-    sw_out = []
-    for p_idx in range(n_probs_sw):
-      fu = sw_pad[2 * p_idx]
-      fd = sw_pad[2 * p_idx + 1]
-      sw_out.append((fu, fd, fu - fd, sw_dir[p_idx]))
-    return tuple(lw_out), tuple(sw_out)
 
-  _LWSW_UNPACK_CACHE[key] = _unpack_both
-  return _unpack_both
+# The deepest column the generated kernels are used for; deeper columns stay
+# on the pure-JAX solve.
+_MAX_NZ = 128
 
 
 def is_available() -> bool:
@@ -142,20 +144,48 @@ def is_available() -> bool:
 
 
 def has_tracer(*trees: Any) -> bool:
-  """Return True if any leaf in `trees` is an active JAX Tracer."""
-  for tree in trees:
-    if tree is None:
-      continue
-    for leaf in jax.tree_util.tree_leaves(tree):
+  """Whether any leaf of `trees` is a JAX tracer (under `jit`, `grad`, ...).
+
+  Plain dataclasses, such as `AtmosphericState`, are not pytrees, so
+  `tree_leaves` returns them whole: their fields are searched as well.
+  """
+  pending = list(trees)
+  while pending:
+    for leaf in jax.tree_util.tree_leaves(pending.pop()):
       if isinstance(leaf, jax.core.Tracer):
         return True
+      if dataclasses.is_dataclass(leaf) and not isinstance(leaf, type):
+        pending.extend(getattr(leaf, f.name) for f in dataclasses.fields(leaf))
   return False
 
 
-def _interior_np(a: np.ndarray, nz: int, axis: int = 0) -> np.ndarray:
-  if a.shape[axis] == nz:
-    return a
-  return np.take(a, range(1, nz + 1), axis=axis)
+def on_mps(x: Any) -> bool:
+  """Whether the solve runs on `mps`: the default backend, or `x`'s device."""
+  if jax.default_backend() == "mps":
+    return True
+  return getattr(getattr(x, "device", None), "platform", None) == "mps"
+
+
+def can_solve(temperature: Any, *inputs: Any) -> bool:
+  """Whether a column-minor solve of `temperature` can run on these kernels.
+
+  Args:
+    temperature: The `(nz + 2, nc)` temperature of the solve.
+    *inputs: Every other input of the solve, searched for tracers: a traced
+      solve (`jax.jit`, autodiff) stays on the pure-JAX implementation.
+
+  Returns:
+    Whether the solve is on `mps` with MLX's Metal runtime available, of a
+    supported depth, and concrete.
+  """
+  nzh, nc = temperature.shape
+  return (
+      on_mps(temperature)
+      and 1 <= nzh - 2 <= _MAX_NZ
+      and nc >= 1
+      and is_available()
+      and not has_tracer(temperature, *inputs)
+  )
 
 
 def _get_metal_gas_tables(lookup: Any, vmr_lib: Any, is_lw: bool) -> dict[str, Any]:
@@ -1635,10 +1665,6 @@ def _get_sw_kernel(
   return kern
 
 
-_PLANCK_TABLE_CACHE: dict[int, tuple[object, Any, float, float, int, int]] = {}
-_CLOUD_TABLE_CACHE: dict[tuple[int, bool], tuple[object, Any, Any, tuple[float, ...], int, int, int]] = {}
-
-
 def _get_planck_table(lkp: Any):
   key = id(lkp)
   cached = _PLANCK_TABLE_CACHE.get(key)
@@ -2005,8 +2031,52 @@ def _as_mx(x_jax: jax.Array) -> Any:
   return mx.array(a)
 
 
-_LW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
-_SW_PREP_CACHE: dict[tuple[Any, ...], Any] = {}
+def _stage_cloud_mask(
+    mask: Any,
+    mask_j: jax.Array,
+    nz: int,
+    n_gpt: int,
+    nc: int,
+    per_gpt_axis: int,
+) -> Any:
+  """The cloud mask a solve kernel reads: `(nz, n_gpt, nc)` uint8, in MLX.
+
+  Args:
+    mask: The caller's `cloud_mask_per_gpt`. A JAX mask has already been
+      brought to the kernel layout by the prep jit, as `mask_j`. An MLX mask
+      (staged by the caller to skip that copy) gets the same halo slice,
+      g-point axis swap and cast here.
+    mask_j: The prep jit's mask, used when `mask` is not an MLX array.
+    nz: The number of layers.
+    n_gpt: The number of g-points of the solve.
+    nc: The number of columns.
+    per_gpt_axis: The g-point axis of `mask` (`0` or `1`).
+
+  Returns:
+    The mask in the kernel layout.
+
+  Raises:
+    ValueError: If the mask is not `(nz [+ 2], n_gpt, nc)` with its g-point
+      axis moved to `per_gpt_axis`: the kernels read it unchecked.
+  """
+  if not isinstance(mask, mx.array):
+    m = _as_mx(mask_j)
+  else:
+    m = mask
+    z_axis = 1 - per_gpt_axis
+    if m.ndim == 3 and m.shape[z_axis] != nz:
+      m = m[1 : nz + 1] if z_axis == 0 else m[:, 1 : nz + 1]
+    if per_gpt_axis == 0:
+      m = mx.swapaxes(m, 0, 1)
+    if m.dtype != mx.uint8:
+      m = m.astype(mx.uint8)
+  if tuple(m.shape) != (nz, n_gpt, nc):
+    raise ValueError(
+        f"cloud_mask_per_gpt of shape {tuple(mask.shape)} (per_gpt_axis="
+        f"{per_gpt_axis}) does not hold {n_gpt} g-points on {nz} layers of "
+        f"{nc} columns."
+    )
+  return m
 
 
 def _get_lw_prep_jit(
@@ -2131,14 +2201,18 @@ def solve_lw_zc_metal(
     aerosol_optics: Mapping[str, Any] | None,
     cloud_tau_scale_liq: Any,
     cloud_tau_scale_ice: Any,
-    with_clear_sky: bool,
-    with_aerosol_free: bool,
     per_gpt_axis: int,
     cloud_mask_per_gpt: Any,
     prefixes: list[str],
     reindex_vmr_fn: Any,
 ) -> dict[str, jax.Array]:
-  """Fused Metal implementation of `two_stream.solve_lw_zc` (`lw_solver='two_stream'`)."""
+  """Fused Metal `two_stream.solve_lw_zc` (`lw_solver='two_stream'`).
+
+  `prefixes` and `reindex_vmr_fn` are `two_stream`'s `_problem_prefixes(...)`
+  and `_reindex_vmr_fields`, passed in because `two_stream` imports this
+  module. A `cloud_mask_per_gpt` may be pre-staged as an MLX array, in any
+  layout `two_stream` accepts.
+  """
   nzh, nc = temperature.shape
   nz = nzh - 2
   out_dtype = temperature.dtype
@@ -2184,7 +2258,13 @@ def solve_lw_zc_metal(
   aer_od_mx, aer_ssa_mx, aer_asy_mx = _aer_to_mx_triple(
       aerosol_optics if has_aer else None, nz
   )
-  mask_mx = cloud_mask_per_gpt if mask_is_mx else _as_mx(mask_j)
+  mask_mx = (
+      _stage_cloud_mask(
+          cloud_mask_per_gpt, mask_j, nz, n_gpt, nc, per_gpt_axis
+      )
+      if has_mask
+      else _as_mx(mask_j)
+  )
   v_mx = {k: _as_mx(v) for k, v in zip(vmr_keys, vmr_j, strict=True)}
 
   cell_ints, cell_flts = _eval_cell_interp_compiled(plan, p_mx, t_mx, m_mx, v_mx)
@@ -2259,14 +2339,18 @@ def solve_sw_zc_metal(
     cloud_tau_scale_ice: Any,
     sfc_alb_dir: Any,
     sfc_alb_dif: Any,
-    with_clear_sky: bool,
-    with_aerosol_free: bool,
     per_gpt_axis: int,
     cloud_mask_per_gpt: Any,
     prefixes: list[str],
     reindex_vmr_fn: Any,
 ) -> dict[str, jax.Array]:
-  """Fused Metal implementation of `two_stream.solve_sw_zc`."""
+  """Fused Metal implementation of `two_stream.solve_sw_zc`.
+
+  `prefixes` and `reindex_vmr_fn` are `two_stream`'s `_problem_prefixes(...)`
+  and `_reindex_vmr_fields`, passed in because `two_stream` imports this
+  module. A `cloud_mask_per_gpt` may be pre-staged as an MLX array, in any
+  layout `two_stream` accepts.
+  """
   nzh, nc = temperature.shape
   nz = nzh - 2
   out_dtype = temperature.dtype
@@ -2351,7 +2435,13 @@ def solve_sw_zc_metal(
   aer_od_mx, aer_ssa_mx, aer_asy_mx = _aer_to_mx_triple(
       aerosol_optics if has_aer else None, nz
   )
-  mask_mx = cloud_mask_per_gpt if mask_is_mx else _as_mx(mask_j)
+  mask_mx = (
+      _stage_cloud_mask(
+          cloud_mask_per_gpt, mask_j, nz, plan["n_gpt"], nc, per_gpt_axis
+      )
+      if has_mask
+      else _as_mx(mask_j)
+  )
   v_mx = {k: _as_mx(v) for k, v in zip(vmr_keys, vmr_j, strict=True)}
 
   cell_ints, cell_flts = _eval_cell_interp_compiled(
@@ -2488,15 +2578,19 @@ def solve_lw_sw_zc_metal(
     cloud_tau_scale_ice: Any,
     sfc_alb_dir: Any,
     sfc_alb_dif: Any,
-    with_clear_sky: bool,
-    with_aerosol_free: bool,
     per_gpt_axis: int,
     cloud_mask_lw_per_gpt: Any,
     cloud_mask_sw_per_gpt: Any,
     prefixes: list[str],
     reindex_vmr_fn: Any,
 ) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
-  """Single-queue fused LW + SW Metal solve with shared gas prep and one sync."""
+  """Single-queue fused LW + SW Metal solve with shared gas prep and one sync.
+
+  `prefixes` and `reindex_vmr_fn` are `two_stream`'s `_problem_prefixes(...)`
+  and `_reindex_vmr_fields`, passed in because `two_stream` imports this
+  module. The cloud masks may be pre-staged as MLX arrays, in any layout
+  `two_stream` accepts.
+  """
   nzh, nc = temperature.shape
   nz = nzh - 2
   out_dtype = temperature.dtype
@@ -2588,7 +2682,13 @@ def solve_lw_sw_zc_metal(
   aer_lw_od, aer_lw_ssa, aer_lw_asy = _aer_to_mx_triple(
       aerosol_optics_lw if has_aer_lw else None, nz
   )
-  mask_lw_mx = cloud_mask_lw_per_gpt if mask_lw_is_mx else _as_mx(mask_lw_j)
+  mask_lw_mx = (
+      _stage_cloud_mask(
+          cloud_mask_lw_per_gpt, mask_lw_j, nz, n_gpt_lw, nc, per_gpt_axis
+      )
+      if has_mask_lw
+      else _as_mx(mask_lw_j)
+  )
   v_lw_mx = {k: vmr_mx_list[slot] for k, slot in lw_vmr_slots.items()}
   lw_ci, lw_cf = _eval_cell_interp_compiled(plan_lw, p_mx, t_mx, m_mx, v_lw_mx)
   lw_kern = _get_lw_kernel(plan_lw, nz, has_mask_lw, prob_lw)
@@ -2659,7 +2759,14 @@ def solve_lw_sw_zc_metal(
     aer_sw_od, aer_sw_ssa, aer_sw_asy = _aer_to_mx_triple(
         aerosol_optics_sw if has_aer_sw else None, nz
     )
-    mask_sw_mx = cloud_mask_sw_per_gpt if mask_sw_is_mx else _as_mx(mask_sw_j)
+    mask_sw_mx = (
+        _stage_cloud_mask(
+            cloud_mask_sw_per_gpt, mask_sw_j, nz, plan_sw["n_gpt"], nc,
+            per_gpt_axis,
+        )
+        if has_mask_sw
+        else _as_mx(mask_sw_j)
+    )
     v_sw_mx = {
         k: (
             mx.contiguous(vmr_mx_list[slot][1 : nz + 1])

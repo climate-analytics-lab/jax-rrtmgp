@@ -1171,18 +1171,62 @@ def _interpolate_rows_tpm(
   Returns:
     An array of shape `(*cell_shape, n)`.
   """
-  if jax.default_backend() != 'mps':
-    total = None
-    for eta_side in _SIDES:
-      for p_side in _SIDES:
-        for t_side in _SIDES:
-          ti = getattr(t_interp, f'interp_{t_side}')
-          pi = getattr(p_interp, f'interp_{p_side}')
-          mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
-          weight = (ti.weight * pi.weight) * mi.weight
-          term = table[ti.idx, pi.idx, mi.idx] * weight[..., None]
-          total = term if total is None else total + term
-    return total
+  if jax.default_backend() == 'mps':
+    return _interpolate_rows_tpm_flat(table, t_interp, p_interp, mix_for_t)
+  total = None
+  for eta_side in _SIDES:
+    for p_side in _SIDES:
+      for t_side in _SIDES:
+        ti = getattr(t_interp, f'interp_{t_side}')
+        pi = getattr(p_interp, f'interp_{p_side}')
+        mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
+        weight = (ti.weight * pi.weight) * mi.weight
+        term = table[ti.idx, pi.idx, mi.idx] * weight[..., None]
+        total = term if total is None else total + term
+  return total
+
+
+def _interpolate_rows_te(
+    table: Array,
+    t_interp: Interpolant,
+    mix_for_t: dict[str, Interpolant],
+    leading_idx: Array | None = None,
+) -> Array:
+  """Four-corner interpolation of rows of a `(t, eta, n)` table.
+
+  Same convention as `_interpolate_rows_tpm`, for the minor and Rayleigh
+  tables. With `leading_idx`, the table has one more leading axis that each
+  cell indexes with `leading_idx` (the Rayleigh table's lower/upper half).
+  """
+  if jax.default_backend() == 'mps':
+    return _interpolate_rows_te_flat(table, t_interp, mix_for_t, leading_idx)
+  total = None
+  for eta_side in _SIDES:
+    for t_side in _SIDES:
+      ti = getattr(t_interp, f'interp_{t_side}')
+      mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
+      weight = ti.weight * mi.weight
+      if leading_idx is None:
+        rows = table[ti.idx, mi.idx]
+      else:
+        rows = table[leading_idx, ti.idx, mi.idx]
+      term = rows * weight[..., None]
+      total = term if total is None else total + term
+  return total
+
+
+# On `mps`, MPSGraph lowers a gather of rows by several index arrays to a slow
+# path; the `_flat` forms gather rows of the table flattened to two axes, with
+# the same weights and sum order.
+
+
+def _interpolate_rows_tpm_flat(
+    table: Array,
+    t_interp: Interpolant,
+    p_interp: Interpolant,
+    mix_for_t: dict[str, Interpolant],
+) -> Array:
+  """`_interpolate_rows_tpm`, gathering from the table flattened to 2-D."""
   n_t, n_p, n_eta, width = table.shape
   flat_table = table.reshape(n_t * n_p * n_eta, width)
   tp_bases = {}
@@ -1205,32 +1249,13 @@ def _interpolate_rows_tpm(
   return total
 
 
-def _interpolate_rows_te(
+def _interpolate_rows_te_flat(
     table: Array,
     t_interp: Interpolant,
     mix_for_t: dict[str, Interpolant],
     leading_idx: Array | None = None,
 ) -> Array:
-  """Four-corner interpolation of rows of a `(t, eta, n)` table.
-
-  Same convention as `_interpolate_rows_tpm`, for the minor and Rayleigh
-  tables. With `leading_idx`, the table has one more leading axis that each
-  cell indexes with `leading_idx` (the Rayleigh table's lower/upper half).
-  """
-  if jax.default_backend() != 'mps':
-    total = None
-    for eta_side in _SIDES:
-      for t_side in _SIDES:
-        ti = getattr(t_interp, f'interp_{t_side}')
-        mi = getattr(mix_for_t[t_side], f'interp_{eta_side}')
-        weight = ti.weight * mi.weight
-        if leading_idx is None:
-          rows = table[ti.idx, mi.idx]
-        else:
-          rows = table[leading_idx, ti.idx, mi.idx]
-        term = rows * weight[..., None]
-        total = term if total is None else total + term
-    return total
+  """`_interpolate_rows_te`, gathering from the table flattened to 2-D."""
   if leading_idx is None:
     n_t, n_eta, width = table.shape
     flat_table = table.reshape(n_t * n_eta, width)
@@ -1751,7 +1776,7 @@ def compute_all_gpts_gather(
     is_lw: bool,
     z_leading_output: bool = False,
 ) -> tuple[Array, Array]:
-  """Fused row-gather evaluation of all-g-point gas optics on CPU/GPU/MPS.
+  """All-g-point gas optics by fused row gathers, for `mps`.
 
   Packs `[kmajor, planck_fraction]` per band group so both quantities share a
   single 8-corner gather, and packs all minor-absorber intervals (plus the SW
