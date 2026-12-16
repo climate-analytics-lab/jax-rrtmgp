@@ -601,6 +601,8 @@ class RRTMGP:
       cloud_path_ice_sw_per_gpt: Array | None = None,
       cloud_mask_lw_per_gpt: Array | None = None,
       cloud_mask_sw_per_gpt: Array | None = None,
+      cloud_log_probability_lw_per_gpt: Array | None = None,
+      cloud_log_probability_sw_per_gpt: Array | None = None,
       vmr_fields: dict[str, Array] | None = None,
       aerosol_optics_lw: dict[str, Array] | None = None,
       aerosol_optics_sw: dict[str, Array] | None = None,
@@ -644,6 +646,13 @@ class RRTMGP:
       * `cloud_mask_{lw,sw}_per_gpt`: boolean McICA masks of the bulk paths,
         in the same layout, as an alternative to per-g-point paths (one byte
         per entry rather than four floats; see `two_stream.solve_lw_zc`).
+      * `cloud_log_probability_{lw,sw}_per_gpt`: experimental differentiable
+        log probability of each realized cloud pattern, `(n_gpt, nc)`.
+        Adds its likelihood-ratio contribution to each spectral flux before
+        summing. Forward values are unchanged. Gradients estimate a response
+        averaged over independent cloud draws; they are not derivatives of
+        a fixed realization. Caller is responsible for the correct sampling
+        law and for validating noise and use with nonlinear objectives.
       * `aerosol_optics_{lw,sw}`: `(n_bnd, nz[+2], nc)` per key.
       * `vmr_fields`: `(nz + 2, nc)` per gas.
       * `zenith`, `irrad`, `sfc_alb`, `sfc_emis`, `sfc_temperature`: scalars
@@ -704,6 +713,7 @@ class RRTMGP:
           lw_solver=lw_solver,
           lw_secant=lw_secant,
           cloud_mask_per_gpt=cloud_mask_lw_per_gpt,
+          cloud_log_probability_per_gpt=cloud_log_probability_lw_per_gpt,
           **common,
       )
     with jax.named_scope('sw'):
@@ -720,6 +730,7 @@ class RRTMGP:
           sfc_alb_dir=sfc_alb_dir,
           sfc_alb_dif=sfc_alb_dif,
           cloud_mask_per_gpt=cloud_mask_sw_per_gpt,
+          cloud_log_probability_per_gpt=cloud_log_probability_sw_per_gpt,
           **common,
       )
     return self._outputs(

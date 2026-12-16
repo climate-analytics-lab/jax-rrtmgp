@@ -1008,6 +1008,56 @@ class RRTMGPColumnMinorTest(unittest.TestCase):
             self, want, got, axis=0, rtol=1e-5, flux_atol=1e-4
         )
 
+  def test_cloud_log_probabilities_add_a_score_and_change_no_value(self):
+    """`cloud_log_probability_*_per_gpt` through `compute_heating_rate_zc`.
+
+    The term added to each g-point's flux is `(flux - clear_flux)` times
+    `logp - stop_gradient(logp)`, so every output keeps its value, and a
+    unit tangent on every log-probability of a spectrum gives that spectrum's
+    broadband cloud effect: all-sky minus clear-sky. Clear-sky outputs and
+    the other spectrum carry none.
+    """
+    rt, _, kw_zc, _, mcica_zc = _varied_columns()
+    shape = {
+        band: mcica_zc[f'cloud_mask_{band}_per_gpt'].shape[1:]
+        for band in ('lw', 'sw')
+    }
+
+    def solve(logp_lw, logp_sw):
+      return rt.compute_heating_rate_zc(
+          **kw_zc,
+          **mcica_zc,
+          cloud_log_probability_lw_per_gpt=logp_lw,
+          cloud_log_probability_sw_per_gpt=logp_sw,
+          gpt_chunk=16,
+          **_FLAGS,
+      )
+
+    zeros = {band: jnp.zeros(shape[band], jnp.float32) for band in shape}
+    plain = rt.compute_heating_rate_zc(
+        **kw_zc, **mcica_zc, gpt_chunk=16, **_FLAGS
+    )
+    for band, other in (('lw', 'sw'), ('sw', 'lw')):
+      with self.subTest(band=band):
+        tangents = {band: jnp.ones_like(zeros[band]), other: zeros[other]}
+        value, tangent = jax.jvp(
+            solve, (zeros['lw'], zeros['sw']), (tangents['lw'], tangents['sw'])
+        )
+        self.assertEqual(set(value), set(plain))
+        for key in plain:
+          np.testing.assert_array_equal(value[key], plain[key], err_msg=key)
+        toa = f'toa_{band}_flux_outgoing_2d_xy'
+        toa_clear = f'toa_{band}_flux_outgoing_clearsky_2d_xy'
+        cloud_effect = np.asarray(plain[toa]) - np.asarray(plain[toa_clear])
+        self.assertGreater(np.abs(cloud_effect).max(), 1.0)
+        np.testing.assert_allclose(
+            tangent[toa], cloud_effect, rtol=1e-4, atol=1e-2
+        )
+        np.testing.assert_array_equal(tangent[toa_clear], 0.0)
+        np.testing.assert_array_equal(
+            tangent[f'toa_{other}_flux_outgoing_2d_xy'], 0.0
+        )
+
   def test_masks_and_per_gpt_paths_are_exclusive(self):
     rt, _, kw_zc, _, mcica_zc = _varied_columns()
     paths = {
