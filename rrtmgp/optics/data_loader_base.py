@@ -15,8 +15,10 @@
 """A base loader for the RRTMGP lookup tables in netCDF format."""
 
 from collections.abc import Sequence
+import contextlib
 import os
 from typing import TypeAlias
+import uuid
 
 from pathlib import Path
 import jax
@@ -44,19 +46,50 @@ def create_index(name_arr: Sequence[str]) -> dict[str, int]:
 
 
 def _create_local_file(filepath: str) -> str:
-  """Copies remote files locally so they can be ingested by netCDF reader."""
-  # Create local directory.
-  if os.path.exists(_NETCDF_DATA_DIR):
-    assert os.path.isdir(_NETCDF_DATA_DIR)
-  else:
-    os.makedirs(_NETCDF_DATA_DIR)
-  local_filename = os.path.join(_NETCDF_DATA_DIR, os.path.basename(filepath))
-  # Copy the file from remote location if not already present.
-  if os.path.exists(local_filename):
-    assert os.path.isfile(local_filename)
-  else:
-    path = Path(local_filename)
-    path.write_bytes(Path(filepath).read_bytes())
+  """Copies a packaged table into the local cache so netCDF4 can read it.
+
+  Several processes may fill one cache at once (pytest-xdist workers that each
+  build `RRTMGP`, say), so neither step assumes it is alone:
+
+  - `exist_ok` lets every process create the directory. Testing for it and
+    then creating it fails in whichever process loses the race.
+  - The table is written under a temporary name in the same directory and then
+    renamed onto its own. `os.replace` is atomic on POSIX, so a reader finds no
+    table or a whole one, never one another process is still writing. When two
+    processes copy the same table, the later rename swaps in identical bytes,
+    and a reader that already opened the earlier copy keeps it.
+
+  A cached table whose size differs from the packaged one is copied again: it
+  is a partial write left by an earlier version, which wrote in place, or a
+  table of the same name from another release.
+
+  Args:
+    filepath: Path of the packaged netCDF file.
+
+  Returns:
+    The path of the cached copy.
+  """
+  os.makedirs(_NETCDF_DATA_DIR, exist_ok=True)
+  basename = os.path.basename(filepath)
+  local_filename = os.path.join(_NETCDF_DATA_DIR, basename)
+  if os.path.isfile(local_filename) and (
+      os.path.getsize(local_filename) == os.path.getsize(filepath)
+  ):
+    return local_filename
+  # `open(..., 'xb')` on a unique name rather than `tempfile.mkstemp`: it
+  # honours the umask as the in-place write did, where `mkstemp` would publish
+  # the table readable by its owner alone and break a cache shared by a group.
+  tmp_filename = os.path.join(
+      _NETCDF_DATA_DIR, f'.{basename}.{uuid.uuid4().hex}.tmp'
+  )
+  try:
+    with open(tmp_filename, 'xb') as f:
+      f.write(Path(filepath).read_bytes())
+    os.replace(tmp_filename, local_filename)
+  except BaseException:
+    with contextlib.suppress(FileNotFoundError):
+      os.remove(tmp_filename)
+    raise
   return local_filename
 
 

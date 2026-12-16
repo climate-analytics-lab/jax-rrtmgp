@@ -63,6 +63,9 @@ The netCDF data files are copied out of the package into a local cache before
 they are read. The cache is `/tmp/netcdf/data` by default; set the environment
 variable `RRTMGP_NETCDF_CACHE_DIR` before importing `rrtmgp` to put it elsewhere
 (for example on a host where `/tmp/netcdf` belongs to another user).
+Processes that start at the same time, such as pytest-xdist workers, can share
+one cache: each table is written under a temporary name and renamed into place,
+so a reader sees either no table or a complete one.
 
 ## Performance: placements, layouts and backends
 
