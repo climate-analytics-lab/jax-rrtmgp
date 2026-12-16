@@ -153,6 +153,21 @@ def recurrent_op(
   shape = inputs[v].shape  # pylint: disable=undefined-loop-variable, pylint: disable=undefined-variable
   assert len(shape) == 3
   nz = shape[2]
+  if jax.default_backend() == 'mps':
+    arg_names = [
+        k for j, k in enumerate(inspect.getfullargspec(f).args) if j != 0
+    ]
+    layers = [None] * nz
+    carry = init
+    for i in range(nz):
+      slice_idx = i if forward else nz - 1 - i
+      arg_list = [inputs[k][:, :, slice_idx] for k in arg_names]
+      carry, next_layer = f(carry, *arg_list)
+      layers[slice_idx] = next_layer
+    output = jnp.stack(layers, axis=-1)
+    if fence_chain:
+      return jax.lax.optimization_barrier((carry, output))
+    return carry, output
   output = jnp.zeros_like(inputs[v])  # pylint: disable=undefined-loop-variable, pylint: disable=undefined-variable
   carry = init
   for i in range(nz):
@@ -264,7 +279,7 @@ def recurrent_op_with_halos(
   else:
     carry, output = recurrent_op(f, init, inputs, forward, fence_chain)
 
-  if backend.use_tpu_kernels():
+  if backend.use_tpu_kernels() or jax.default_backend() == 'mps':
     # Restore halo layers via concatenation rather than `.at[...].set(...)`,
     # which lowers to scatters (serial on a TPU), in every layout and under
     # `vmap`. On CPU/GPU the indexed update is kept: there it is part of the

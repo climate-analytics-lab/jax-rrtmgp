@@ -189,7 +189,17 @@ def lookup_values_direct_indexing(vals, idx_list: Sequence[Array]) -> Array:
     An array having the same shape as an element of `idx_list` where the indices
     have been replaced by the corresponding value from `vals`.
   """
-  return vals[tuple(idx_list)]
+  if jax.default_backend() != 'mps' or len(idx_list) <= 1:
+    return vals[tuple(idx_list)]
+  dim0 = vals.shape[0]
+  idx0 = jnp.asarray(idx_list[0], dtype=jnp.int32)
+  flat_idx = jnp.where(idx0 < 0, idx0 + dim0, idx0)
+  for axis, idx in enumerate(idx_list[1:], start=1):
+    dim = vals.shape[axis]
+    idx_i = jnp.asarray(idx, dtype=jnp.int32)
+    idx_i = jnp.where(idx_i < 0, idx_i + dim, idx_i)
+    flat_idx = flat_idx * dim + idx_i
+  return vals.reshape(-1)[flat_idx]
 
 
 def evaluate_weighted_lookup(

@@ -29,6 +29,7 @@ from rrtmgp.optics import atmospheric_state
 from rrtmgp.optics import lookup_volume_mixing_ratio
 from rrtmgp.optics import optics
 from rrtmgp.rte import longwave_noscat
+from rrtmgp.rte import metal_kernels
 from rrtmgp.rte import two_stream
 
 Array: TypeAlias = jax.Array
@@ -126,6 +127,9 @@ class RRTMGP:
         radiative_transfer_cfg.save_lw_sw_heating_rates
     )
     self._do_clear_sky = radiative_transfer_cfg.do_clear_sky
+    # `compute_heating_rate_zc`'s pre- and post-processing, jitted on `mps`.
+    self._zc_inputs_jit = None
+    self._zc_outputs_jit = None
 
     # Load and store the atmospheric gas concentrations.
     self.atmospheric_state = atmospheric_state.from_config(
@@ -577,6 +581,64 @@ class RRTMGP:
     if (v := f'rad_heat_sw{t}_1d_z') in df:
       output[v] = _horiz_mean(sw_heating_rate, axis)
 
+  def _zc_inputs(
+      self,
+      temperature: Array,
+      q_t: Array,
+      q_c: Array | None,
+      p_ref_zc: Array,
+      vmr_fields: dict[str, Array] | None,
+      cloud_path_liq: Array | None,
+      cloud_path_ice: Array | None,
+      rho_zc: Array | None,
+      q_liq: Array | None,
+      q_ice: Array | None,
+      h: float | Array,
+  ) -> tuple[Array, Array, Array, dict[str, Array], Array, Array | None,
+             Array | None]:
+    """The solve inputs `compute_heating_rate_zc` derives from its arguments.
+
+    Returns the temperature with its halos re-filled, the clipped `q_t` and
+    `q_c`, the volume mixing ratios, the air molecules per area and the cloud
+    paths (given, or derived from `rho_zc * q * h`).
+    """
+    axis = 0
+    temperature = _fill_halo(temperature, axis)
+    # See `compute_heating_rate` for the clipping.
+    q_t = jnp.clip(q_t, 0.0, None)
+    q_c = jnp.zeros_like(q_t) if q_c is None else jnp.clip(q_c, 0.0, None)
+    # The per-call overrides of `_atmospheric_state` leave `vmr` as configured.
+    vmr_fields = self._vmr_fields(
+        self.atmospheric_state, p_ref_zc, vmr_fields, q_t, q_c
+    )
+    molecules_per_area = _air_molecules_per_area(
+        p_ref_zc, vmr_fields['h2o'], axis
+    )
+    if cloud_path_liq is None and q_liq is not None and rho_zc is not None:
+      cloud_path_liq = rho_zc * jnp.clip(q_liq, 0.0, None) * h
+    if cloud_path_ice is None and q_ice is not None and rho_zc is not None:
+      cloud_path_ice = rho_zc * jnp.clip(q_ice, 0.0, None) * h
+    return (
+        temperature, q_t, q_c, vmr_fields, molecules_per_area, cloud_path_liq,
+        cloud_path_ice,
+    )
+
+  def _zc_outputs(
+      self,
+      lw_fluxes: dict[str, Array],
+      sw_fluxes: dict[str, Array],
+      p_ref_zc: Array,
+      q_t: Array,
+      q_c: Array,
+      with_clear_sky: bool,
+      with_aerosol_free: bool,
+  ) -> dict[str, Array]:
+    """`_outputs` of a column-minor solve."""
+    return self._outputs(
+        lw_fluxes, sw_fluxes, p_ref_zc, q_t - q_c, with_clear_sky,
+        with_aerosol_free, 0,
+    )
+
   def compute_heating_rate_zc(
       self,
       q_t: Array,
@@ -658,24 +720,61 @@ class RRTMGP:
     assert isinstance(self.optics_lib, optics.RRTMOptics), (
         'compute_heating_rate_zc requires the RRTMOptics scheme.'
     )
-    axis = 0
     atm_state = self._atmospheric_state(zenith, irrad, sfc_alb, sfc_emis)
-    temperature = _fill_halo(temperature, axis)
-    # See `compute_heating_rate` for the clipping.
-    q_t = jnp.clip(q_t, 0.0, None)
-    q_c = jnp.zeros_like(q_t) if q_c is None else jnp.clip(q_c, 0.0, None)
-    vmr_fields = self._vmr_fields(atm_state, p_ref_zc, vmr_fields, q_t, q_c)
-    molecules_per_area = _air_molecules_per_area(
-        p_ref_zc, vmr_fields['h2o'], axis
-    )
     with_clear_sky = self._do_clear_sky or clear_sky_fluxes
     with_aerosol_free = aerosol_free_fluxes
-
     h = self._dz if dz_zc is None else dz_zc
-    if cloud_path_liq is None and q_liq is not None and rho_zc is not None:
-      cloud_path_liq = rho_zc * jnp.clip(q_liq, 0.0, None) * h
-    if cloud_path_ice is None and q_ice is not None and rho_zc is not None:
-      cloud_path_ice = rho_zc * jnp.clip(q_ice, 0.0, None) * h
+    args = (
+        temperature, q_t, q_c, p_ref_zc, vmr_fields, cloud_path_liq,
+        cloud_path_ice, rho_zc, q_liq, q_ice, h,
+    )
+    # A concrete call on `mps` runs its pre- and post-processing as one jitted
+    # program each rather than op by op, and its solves as fused Metal kernels
+    # when it can (`metal_kernels`).
+    mps_jit = metal_kernels.on_mps(temperature) and not (
+        metal_kernels.has_tracer(*args)
+    )
+    zc_inputs, zc_outputs = self._zc_inputs, self._zc_outputs
+    if mps_jit:
+      if self._zc_inputs_jit is None:
+        self._zc_inputs_jit = jax.jit(self._zc_inputs)
+        self._zc_outputs_jit = jax.jit(self._zc_outputs, static_argnums=(5, 6))
+      zc_inputs, zc_outputs = self._zc_inputs_jit, self._zc_outputs_jit
+    (
+        temperature, q_t, q_c, vmr_fields, molecules_per_area, cloud_path_liq,
+        cloud_path_ice,
+    ) = zc_inputs(*args)
+
+    if (
+        mps_jit
+        and lw_solver == two_stream.LW_SOLVER_TWO_STREAM
+        and cloud_path_liq_lw_per_gpt is None
+        and cloud_path_ice_lw_per_gpt is None
+        and cloud_path_liq_sw_per_gpt is None
+        and cloud_path_ice_sw_per_gpt is None
+        and metal_kernels.can_solve(
+            temperature, p_ref_zc, molecules_per_area, atm_state, vmr_fields,
+            sfc_temperature, cloud_r_eff_liq, cloud_path_liq, cloud_r_eff_ice,
+            cloud_path_ice, aerosol_optics_lw, aerosol_optics_sw,
+            cloud_tau_scale_liq, cloud_tau_scale_ice, sfc_alb_dir,
+            sfc_alb_dif, cloud_mask_lw_per_gpt, cloud_mask_sw_per_gpt,
+        )
+    ):
+      # Both solves on one MLX stream, with one synchronization.
+      lw_fluxes, sw_fluxes = metal_kernels.solve_lw_sw_zc_metal(
+          p_ref_zc, temperature, molecules_per_area, self.optics_lib,
+          atm_state, vmr_fields, sfc_temperature, cloud_r_eff_liq,
+          cloud_path_liq, cloud_r_eff_ice, cloud_path_ice, aerosol_optics_lw,
+          aerosol_optics_sw, cloud_tau_scale_liq, cloud_tau_scale_ice,
+          sfc_alb_dir, sfc_alb_dif, per_gpt_axis, cloud_mask_lw_per_gpt,
+          cloud_mask_sw_per_gpt,
+          two_stream._problem_prefixes(with_clear_sky, with_aerosol_free),  # pylint: disable=protected-access
+          two_stream._reindex_vmr_fields,  # pylint: disable=protected-access
+      )
+      return zc_outputs(
+          lw_fluxes, sw_fluxes, p_ref_zc, q_t, q_c, with_clear_sky,
+          with_aerosol_free,
+      )
 
     common = dict(
         cloud_r_eff_liq=cloud_r_eff_liq,
@@ -722,7 +821,7 @@ class RRTMGP:
           cloud_mask_per_gpt=cloud_mask_sw_per_gpt,
           **common,
       )
-    return self._outputs(
-        lw_fluxes, sw_fluxes, p_ref_zc, q_t - q_c, with_clear_sky,
-        with_aerosol_free, axis,
+    return zc_outputs(
+        lw_fluxes, sw_fluxes, p_ref_zc, q_t, q_c, with_clear_sky,
+        with_aerosol_free,
     )
